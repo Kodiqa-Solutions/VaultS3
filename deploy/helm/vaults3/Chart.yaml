@@ -4,8 +4,8 @@ description: Lightweight S3-compatible object storage with a built-in dashboard,
 type: application
 # version  = the chart version (bump on chart changes)
 # appVersion = the VaultS3 image tag this chart defaults to
-version: 0.2.16
-appVersion: "5.0.16"
+version: 0.2.17
+appVersion: "5.0.17"
 home: https://github.com/Kodiqa-Solutions/VaultS3
 sources:
   - https://github.com/Kodiqa-Solutions/VaultS3
@@ -25,15 +25,13 @@ icon: https://raw.githubusercontent.com/Kodiqa-Solutions/VaultS3/main/assets/log
 # fixed or security), with the highlights of CHANGELOG.md.
 annotations:
   artifacthub.io/changes: |
-    - kind: added
-      description: "minFreeMB (default 100): free disk space kept on the volumes so objects can always be deleted; below it new writes get 507 Insufficient Storage"
+    - kind: security
+      description: "VaultS3 5.0.17: built with Go 1.26.11 for GO-2026-6859, which let a client crash the HTTP server"
       links:
         - name: Changelog
           url: https://github.com/Kodiqa-Solutions/VaultS3/blob/main/CHANGELOG.md
-    - kind: changed
-      description: "VaultS3 5.0.16: a write that runs out of disk space is answered 507 Insufficient Storage instead of a 500 or 503 that SDKs retry"
-    - kind: fixed
-      description: "VaultS3 5.0.16: cluster replica repair no longer reports current objects as lost after a network partition"
+    - kind: security
+      description: "VaultS3 5.0.17: dashboard react-router 7.18.7 for four Dependabot alerts"
   artifacthub.io/license: AGPL-3.0
   artifacthub.io/category: storage
   artifacthub.io/links: |
@@ -45,4 +43,4 @@ annotations:
       url: https://vaults3.com/migrate-from-minio
   artifacthub.io/images: |
     - name: vaults3
-      image: eniz1806/vaults3:5.0.16
+      image: eniz1806/vaults3:5.0.17

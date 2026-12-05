@@ -6,6 +6,19 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.17] - 2026-12-05
+### Security
+- **Built with Go 1.26.11** for GO-2026-6859, a race in Go's request body
+  size limit (`http.MaxBytesReader`) that can crash an HTTP/1 server. VaultS3
+  limits request bodies with it, so a client could stop the server. Binaries,
+  deb, rpm and apk packages and the Docker image of 5.0.16 and earlier were
+  built with Go 1.26.10.
+- **Dashboard: react-router 7.18.7** for Dependabot alerts GHSA-x8j4-g9rr-8j87,
+  GHSA-8wpx-2pj4-ggvx, GHSA-7m2v-44vx-v55w and GHSA-mjj8-rxh9-q8f5. The
+  dashboard runs only in the browser and uses none of the affected server
+  rendering or `redirect()` code. The one that applies, a slow route match,
+  could only slow down the viewer's own tab.
+
 ## [5.0.16] - 2026-11-10
 Found by filling the disks of a test server and by cluster load tests that cut
 nodes off the network, freeze them and slow their network down.

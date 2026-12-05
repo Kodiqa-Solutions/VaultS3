@@ -64,6 +64,12 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.17
+
+A security rebuild with Go 1.26.11 for a bug that let a client crash the
+server, plus a dashboard dependency update. Nothing to migrate, no behaviour
+changes, and rolling back to 5.0.16 is safe.
+
 ## Upgrading to 5.0.16
 
 - **New object data is refused with `507 Insufficient Storage` when less than
