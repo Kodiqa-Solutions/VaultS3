@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 )
 
 // A failed rewrite of an existing version must leave that version intact. The
@@ -53,10 +55,10 @@ func TestPutObjectVersionFailureKeepsPreviousVersion(t *testing.T) {
 // without pulling the power.
 func TestFileSystemWritesAreSynced(t *testing.T) {
 	var files, dirs int
-	origF, origD := syncFile, syncDirFn
+	origF, origD := syncFile, durable.SyncDir
 	syncFile = func(f *os.File) error { files++; return origF(f) }
-	syncDirFn = func(d string) error { dirs++; return origD(d) }
-	t.Cleanup(func() { syncFile, syncDirFn = origF, origD })
+	durable.SyncDir = func(d string) error { dirs++; return origD(d) }
+	t.Cleanup(func() { syncFile, durable.SyncDir = origF, origD })
 
 	fs, err := NewFileSystem(t.TempDir())
 	if err != nil {
@@ -71,15 +73,16 @@ func TestFileSystemWritesAreSynced(t *testing.T) {
 	if _, _, err := fs.PutObjectVersion("b", "a/k", "v1", strings.NewReader("y"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if files != 2 || dirs != 2 {
-		t.Fatalf("file syncs=%d dir syncs=%d, want 2 and 2", files, dirs)
+	if files != 2 || dirs < 2 {
+		t.Fatalf("file syncs=%d dir syncs=%d, want 2 and at least 2", files, dirs)
 	}
+	before := dirs
 
 	fs.SetSyncDirs(false)
 	if _, _, err := fs.PutObject("b", "a/k", strings.NewReader("z"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if files != 3 || dirs != 2 {
-		t.Fatalf("with SetSyncDirs(false): file syncs=%d dir syncs=%d, want 3 and 2", files, dirs)
+	if files != 3 || dirs != before {
+		t.Fatalf("with SetSyncDirs(false): file syncs=%d dir syncs=%d, want 3 and %d", files, dirs, before)
 	}
 }

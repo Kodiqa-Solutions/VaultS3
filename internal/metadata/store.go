@@ -10,12 +10,14 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
 	bolt "go.etcd.io/bbolt"
 )
@@ -363,6 +365,12 @@ func NewStore(path string) (*Store, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 1 * time.Second, InitialMmapSize: mmap})
 	if err != nil {
 		return nil, fmt.Errorf("open metadata db: %w", err)
+	}
+	// The file may be new. Its commits are synced, its name is not: a power
+	// loss dropped the whole database of a new installation (issue #66).
+	if err := durable.SyncDir(filepath.Dir(path)); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sync metadata dir: %w", err)
 	}
 
 	s := &Store{db: db}
@@ -1190,13 +1198,30 @@ func (s *Store) GetObjectMetaConsistent(bucket, key string) (*ObjectMeta, error)
 	return s.GetObjectMeta(bucket, key)
 }
 
+// ErrRecordNotFound means there is no such object or version, as opposed to any
+// other error, after which nobody can tell.
+var ErrRecordNotFound = errors.New("record not found")
+
+// notFound is an ErrRecordNotFound with its own message.
+type notFound string
+
+func (e notFound) Error() string        { return string(e) }
+func (e notFound) Is(target error) bool { return target == ErrRecordNotFound }
+
+// errRestoring: a snapshot restore replaces the buckets, and they are missing
+// for a moment.
+var errRestoring = fmt.Errorf("%w: it is being restored from a snapshot", ErrShardUnavailable)
+
 func (s *Store) GetObjectMeta(bucket, key string) (*ObjectMeta, error) {
 	var meta *ObjectMeta
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectsBucket)
+		if b == nil {
+			return errRestoring
+		}
 		data := b.Get(objectMetaKey(bucket, key))
 		if data == nil {
-			return fmt.Errorf("object metadata not found: %s/%s", bucket, key)
+			return notFound(fmt.Sprintf("object metadata not found: %s/%s", bucket, key))
 		}
 		meta = &ObjectMeta{}
 		return json.Unmarshal(data, meta)
@@ -1916,9 +1941,12 @@ func (s *Store) GetObjectVersion(bucket, key, versionID string) (*ObjectMeta, er
 	var meta *ObjectMeta
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(objectVersionsBucket)
+		if b == nil {
+			return errRestoring
+		}
 		data := b.Get(versionKey(bucket, key, versionID))
 		if data == nil {
-			return fmt.Errorf("version not found: %s/%s?versionId=%s", bucket, key, versionID)
+			return notFound(fmt.Sprintf("version not found: %s/%s?versionId=%s", bucket, key, versionID))
 		}
 		meta = &ObjectMeta{}
 		return json.Unmarshal(data, meta)

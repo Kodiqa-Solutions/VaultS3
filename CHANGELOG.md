@@ -6,6 +6,57 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.18] - 2026-12-19
+### Security
+- **Built with Go 1.26.12 and golang.org/x/net 0.64.0** for GO-2026-7037,
+  GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052: requests that use
+  excessive CPU or memory in Go's HTTP, media type and multipart form code, and
+  a pooled connection mix-up behind an HTTPS proxy.
+- **Deleting a folder marker no longer deletes the object of that name.** A
+  delete of the key `a/` removed the data of the separate object `a`, which then
+  listed but could not be read. It needed only the permission to delete `a/`, and
+  an object lock on `a` did not stop it. On a cluster it removed the copies on
+  every node, and with erasure coding writing `a/` did the same.
+- **A migration from another server no longer replaces an object under object
+  lock.** With the destination bucket already in use, a source object of the same
+  key and another size overwrote it, retention included. Such an object is now
+  reported as failed.
+- Dashboard build: vite 8.4.4 for GHSA-p4f5-76q4-ffq7. It affects only the
+  development server on a developer machine, nothing that ships.
+
+### Fixed
+- **A write answered `200` survives a power loss even when it is the first one
+  in a new folder** (issue #66, reported by @kriyanshii with a reproduction).
+  Syncing a file does not promise to save the names of the folders above it.
+  VaultS3 synced the folder an object is in, but not new folders above it, a
+  new bucket's folder, or the folder of a newly created metadata database.
+  Filesystems that save only what was asked for could drop those on a power
+  loss or kernel crash: objects then listed but answered 404, and a new
+  installation could start with an empty database. They are now all synced
+  before the answer. Stopping or killing the server was never affected.
+- **Moving an object back from the cold tier no longer risks both copies.** The
+  cold copy was deleted before the restored file's name was synced.
+- **An uploaded part of a multipart upload is synced before its `200`**, like an
+  object. The parts were checked on completion, so a lost one failed the upload
+  and never produced a damaged object.
+- The same sync was added for packed volumes, the Raft log and shard folders of
+  a cluster, local backups and the saved vector index.
+- On Windows the folder sync is skipped, because the system refuses it.
+  On filesystems that cannot sync folders at all (some network and FUSE mounts)
+  VaultS3 now logs a warning once and goes on, where every upload failed.
+- **An upload no longer fails with a 500 when a delete empties its folder at the
+  same moment.** The delete removed the folder between the upload making it and
+  writing into it.
+- **On a cluster, an object written just after a delete of the same key no longer
+  loses its data.** A delete tells the other nodes to remove their copies after
+  it was answered. When the next write of the key went to another node within
+  milliseconds, that request arrived after it and removed the new object's data
+  on every node: the write was answered 200, and the object listed but could not
+  be read. A node now checks the current record, under the key's lock, before
+  it removes a file. Found by a load test; the bug is older than 5.0.17.
+- A metadata shard that failed to start on a disk error can be started again.
+  Its log stayed locked, and the next attempt waited for it forever.
+
 ## [5.0.17] - 2026-12-05
 ### Security
 - **Built with Go 1.26.11** for GO-2026-6859, a race in Go's request body

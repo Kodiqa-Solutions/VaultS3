@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
@@ -51,7 +52,7 @@ func NewNode(cfg ClusterConfig, metaStore *metadata.Store) (*Node, error) {
 	}
 
 	// Ensure data directory exists
-	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
+	if err := durable.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return nil, fmt.Errorf("cluster: create data dir: %w", err)
 	}
 
@@ -99,6 +100,10 @@ func NewNode(cfg ClusterConfig, metaStore *metadata.Store) (*Node, error) {
 	snapshotStore, err := raft.NewFileSnapshotStore(cfg.DataDir, 3, os.Stderr)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: create snapshot store: %w", err)
+	}
+	// The log file and the snapshot folder may be new.
+	if err := durable.SyncDir(cfg.DataDir); err != nil {
+		return nil, fmt.Errorf("cluster: sync data dir: %w", err)
 	}
 
 	node, err := newNodeWithDeps(cfg, metaStore, raftDeps{

@@ -31,6 +31,7 @@ import (
 	"github.com/Kodiqa-Solutions/VaultS3/internal/cluster"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/dashboard"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/erasure"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/lambda"
@@ -362,7 +363,7 @@ func New(cfg *config.Config) (*Server, error) {
 
 	// Initialize metadata store
 	metaDir := cfg.Storage.MetadataDir
-	if err := os.MkdirAll(metaDir, 0755); err != nil {
+	if err := durable.MkdirAll(metaDir, 0755); err != nil {
 		return nil, fmt.Errorf("create metadata dir: %w", err)
 	}
 	store, err := metadata.NewStore(filepath.Join(metaDir, "vaults3.db"))

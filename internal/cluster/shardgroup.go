@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
@@ -182,13 +183,21 @@ func (rt *ShardRuntime) Start(shard int, m *ShardMap) (*ShardGroup, error) {
 	}
 
 	dir := filepath.Join(rt.dataDir, fmt.Sprintf("shard-%d", shard))
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := durable.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("cluster: create shard %d dir: %w", shard, err)
 	}
 	logStore, err := raftboltdb.New(raftboltdb.Options{Path: filepath.Join(dir, "raft-log.db")})
 	if err != nil {
 		return nil, fmt.Errorf("cluster: shard %d log store: %w", shard, err)
 	}
+	// Left open on an error, the log would stay locked and the next attempt
+	// to start this shard would wait for it forever.
+	started := false
+	defer func() {
+		if !started {
+			_ = logStore.Close()
+		}
+	}()
 	snapshots, err := raft.NewFileSnapshotStore(dir, 3, os.Stderr)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: shard %d snapshot store: %w", shard, err)
@@ -198,11 +207,18 @@ func (rt *ShardRuntime) Start(shard int, m *ShardMap) (*ShardGroup, error) {
 		return nil, fmt.Errorf("cluster: shard %d metadata store: %w", shard, err)
 	}
 
+	// The log file and the snapshot folder may be new.
+	if err := durable.SyncDir(dir); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("cluster: sync shard %d dir: %w", shard, err)
+	}
+
 	g, err := rt.startLocked(shard, m, store, shardGroupDeps{logStore: logStore, stable: logStore, snapshots: snapshots})
 	if err != nil {
 		store.Close()
 		return nil, err
 	}
+	started = true
 	return g, nil
 }
 
@@ -235,7 +251,7 @@ func (rt *ShardRuntime) startLocked(shard int, m *ShardMap, store *metadata.Stor
 	if m.IsFounder(shard, rt.nodeID) {
 		hasState, err := raft.HasExistingState(deps.logStore, deps.stable, deps.snapshots)
 		if err != nil {
-			r.Shutdown()
+			_ = r.Shutdown().Error() // the caller closes its log next
 			trans.Close()
 			return nil, fmt.Errorf("cluster: shard %d state check: %w", shard, err)
 		}
@@ -244,7 +260,7 @@ func (rt *ShardRuntime) startLocked(shard int, m *ShardMap, store *metadata.Stor
 			for _, id := range m.Founders[shard] {
 				addr, err := rt.provider.ServerAddr(raft.ServerID(id))
 				if err != nil {
-					r.Shutdown()
+					_ = r.Shutdown().Error() // the caller closes its log next
 					trans.Close()
 					return nil, fmt.Errorf("cluster: shard %d: address of founder %s: %w", shard, id, err)
 				}
@@ -254,7 +270,7 @@ func (rt *ShardRuntime) startLocked(shard int, m *ShardMap, store *metadata.Stor
 			// committed map, so the group they form is one group.
 			if err := r.BootstrapCluster(raft.Configuration{Servers: servers}).Error(); err != nil &&
 				!errors.Is(err, raft.ErrCantBootstrap) {
-				r.Shutdown()
+				_ = r.Shutdown().Error() // the caller closes its log next
 				trans.Close()
 				return nil, fmt.Errorf("cluster: shard %d bootstrap: %w", shard, err)
 			}

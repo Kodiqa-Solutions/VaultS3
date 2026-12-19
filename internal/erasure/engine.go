@@ -103,7 +103,23 @@ func (e *Engine) DeleteBucketDir(bucket string) error {
 
 // --- Object operations ---
 
+// A folder marker ("a/") holds no data and is never coded: each operation below
+// leaves it to the inner engine. Its shard paths would be those of the object
+// "a", whose data writing or deleting the marker then removed.
+
 func (e *Engine) PutObject(bucket, key string, reader io.Reader, size int64) (int64, string, error) {
+	if storage.IsDirMarker(key) {
+		// The inner engine drops a marker's body. One large enough to be coded
+		// used to be kept: refuse it rather than lose it.
+		head, err := io.ReadAll(io.LimitReader(reader, e.cfg.BlockSize))
+		if err != nil {
+			return 0, "", fmt.Errorf("read object data: %w", err)
+		}
+		if int64(len(head)) >= e.cfg.BlockSize {
+			return 0, "", fmt.Errorf("a key ending in / is a folder and cannot hold data: %s/%s", bucket, key)
+		}
+		return e.inner.PutObject(bucket, key, bytes.NewReader(head), int64(len(head)))
+	}
 	// A bucket that opted out of erasure coding streams straight to the inner
 	// engine, so it pays neither the parity overhead nor the whole-object buffer
 	// that encoding requires (issue #39).
@@ -316,6 +332,9 @@ func (e *Engine) removeShards(bucket, key string, meta *ShardMeta, n int) error 
 }
 
 func (e *Engine) GetObject(bucket, key string) (storage.ReadSeekCloser, int64, error) {
+	if storage.IsDirMarker(key) {
+		return e.inner.GetObject(bucket, key)
+	}
 	// Check if this is an erasure-coded object (has shard metadata)
 	mKey := metaKey(key)
 	if e.backendFor(0).ObjectExists(bucket, mKey) {
@@ -447,6 +466,9 @@ func (e *Engine) readWholeShard(bucket, key string, meta *ShardMeta, i int) ([]b
 }
 
 func (e *Engine) DeleteObject(bucket, key string) error {
+	if storage.IsDirMarker(key) {
+		return e.inner.DeleteObject(bucket, key)
+	}
 	mKey := metaKey(key)
 	if !e.backendFor(0).ObjectExists(bucket, mKey) {
 		// Not erasure-coded
@@ -474,6 +496,9 @@ func (e *Engine) DeleteObject(bucket, key string) error {
 }
 
 func (e *Engine) ObjectExists(bucket, key string) bool {
+	if storage.IsDirMarker(key) {
+		return e.inner.ObjectExists(bucket, key)
+	}
 	// Check for EC metadata first
 	if e.backendFor(0).ObjectExists(bucket, metaKey(key)) {
 		return true
@@ -482,6 +507,9 @@ func (e *Engine) ObjectExists(bucket, key string) bool {
 }
 
 func (e *Engine) ObjectSize(bucket, key string) (int64, error) {
+	if storage.IsDirMarker(key) {
+		return e.inner.ObjectSize(bucket, key)
+	}
 	// Check for EC metadata
 	mKey := metaKey(key)
 	if e.backendFor(0).ObjectExists(bucket, mKey) {

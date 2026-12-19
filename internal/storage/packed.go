@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/klauspost/compress/zstd"
 	bolt "go.etcd.io/bbolt"
 )
@@ -36,10 +37,11 @@ type PackedEngine struct {
 	maxObjSize int64
 	volMaxSize int64
 
-	mu         sync.Mutex // guards the active volume state below
-	activeID   uint32
-	activeFile *os.File
-	activeSize int64
+	mu          sync.Mutex // guards the active volume state below
+	activeID    uint32
+	activeFile  *os.File
+	activeSize  int64
+	activeNamed bool // the active volume file's name has been synced
 
 	compactMu   sync.RWMutex // read-held during a packed read; write-held while deleting a compacted volume
 	compactLock sync.Mutex   // ensures only one compaction runs at a time
@@ -65,12 +67,17 @@ func NewPackedEngine(inner Engine, maxObjSize, volMaxSize int64) (*PackedEngine,
 		volMaxSize = 1 << 30 // 1 GiB
 	}
 	dir := filepath.Join(inner.DataDir(), "_volumes")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := durable.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create volumes dir: %w", err)
 	}
 	index, err := bolt.Open(filepath.Join(dir, "index.db"), 0o644, &bolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("open volume index: %w", err)
+	}
+	// The index file may be new: its name has to survive a power loss too.
+	if err := durable.SyncDir(dir); err != nil {
+		index.Close()
+		return nil, fmt.Errorf("sync volumes dir: %w", err)
 	}
 	if err := index.Update(func(tx *bolt.Tx) error {
 		_, e := tx.CreateBucketIfNotExists(locBucket)
@@ -122,6 +129,7 @@ func (p *PackedEngine) openVolume(id uint32) error {
 	p.activeID = id
 	p.activeFile = f
 	p.activeSize = info.Size()
+	p.activeNamed = false
 	return nil
 }
 
@@ -180,6 +188,14 @@ func (p *PackedEngine) appendFrame(frame []byte) (uint32, int64, error) {
 	}
 	if err := p.activeFile.Sync(); err != nil {
 		return 0, 0, fmt.Errorf("sync volume: %w", err)
+	}
+	if !p.activeNamed {
+		// The first frame since this volume was opened, and the volume may be
+		// new: its name is not safe until the directory is synced.
+		if err := durable.SyncDir(p.dir); err != nil {
+			return 0, 0, fmt.Errorf("sync volumes dir: %w", err)
+		}
+		p.activeNamed = true
 	}
 	p.activeSize += int64(len(frame))
 	if p.activeSize >= p.volMaxSize {

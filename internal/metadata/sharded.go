@@ -3,6 +3,7 @@ package metadata
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -123,6 +124,9 @@ type ShardResponse struct {
 	// Unavailable marks an Error that means "cannot tell" (ErrShardUnavailable),
 	// which must not be read as a miss on the calling node.
 	Unavailable bool `json:"unavailable,omitempty"`
+	// NotFound marks an Error that means there is no such record
+	// (ErrRecordNotFound).
+	NotFound bool `json:"not_found,omitempty"`
 }
 
 func (r ShardResponse) err() error {
@@ -132,6 +136,10 @@ func (r ShardResponse) err() error {
 	if r.Unavailable {
 		return fmt.Errorf("%w: %s", ErrShardUnavailable, r.Error)
 	}
+	// A node older than 5.0.18 says it in words only.
+	if r.NotFound || strings.HasPrefix(r.Error, "object metadata not found") || strings.HasPrefix(r.Error, "version not found") {
+		return notFound(r.Error)
+	}
 	return errors.New(r.Error)
 }
 
@@ -139,7 +147,7 @@ func shardErr(err error) ShardResponse {
 	if err == nil {
 		return ShardResponse{}
 	}
-	return ShardResponse{Error: err.Error(), Unavailable: errors.Is(err, ErrShardUnavailable)}
+	return ShardResponse{Error: err.Error(), Unavailable: errors.Is(err, ErrShardUnavailable), NotFound: errors.Is(err, ErrRecordNotFound)}
 }
 
 // leaderCatchUp is what a shard group provides to let a new leader apply the
@@ -324,6 +332,12 @@ func (s *ShardedStore) GetObjectMetaConsistent(bucket, key string) (*ObjectMeta,
 
 func (s *ShardedStore) GetObjectVersion(bucket, key, versionID string) (*ObjectMeta, error) {
 	return s.meta(ShardRequest{Op: OpGetObjectVersion, Bucket: bucket, Key: key, VersionID: versionID})
+}
+
+// GetObjectVersionConsistent is GetObjectVersion answered by the shard's leader:
+// a follower may not have a version just written.
+func (s *ShardedStore) GetObjectVersionConsistent(bucket, key, versionID string) (*ObjectMeta, error) {
+	return s.meta(ShardRequest{Op: OpGetObjectVersion, Bucket: bucket, Key: key, VersionID: versionID, LeaderOnly: true})
 }
 
 func (s *ShardedStore) LatestObjectVersion(bucket, key string) (*ObjectMeta, error) {

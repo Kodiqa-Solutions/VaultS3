@@ -1181,7 +1181,11 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 // No object-lock check: nothing is destroyed, which is also why S3 allows it on
 // a locked object.
 func (h *ObjectHandler) writeDeleteMarker(bucket, key, markerVersionID string) (objectDeletion, error) {
-	if old, err := h.store.GetObjectMeta(bucket, key); err == nil && old != nil {
+	old, err := h.store.GetObjectMeta(bucket, key)
+	if errors.Is(err, metadata.ErrShardUnavailable) {
+		return objectDeletion{}, &deleteNotRecorded{op: "read previous version", err: err} // there may be one to keep
+	}
+	if err == nil && old != nil {
 		// An object written BEFORE versioning was enabled on its bucket carries no
 		// version id, and the guard here used to be `old.VersionID != ""`, so such
 		// an object was never demoted into a version record. The marker then

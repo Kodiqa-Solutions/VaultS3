@@ -17,7 +17,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
 // validUploadID ensures uploadID is hex-only to prevent path traversal.
@@ -69,14 +71,22 @@ func (h *ObjectHandler) CreateMultipartUpload(w http.ResponseWriter, r *http.Req
 		LockLegalHold:      r.Header.Get("X-Amz-Object-Lock-Legal-Hold"),
 	}
 
-	if err := h.multipartStore().CreateMultipartUpload(upload); err != nil {
+	// The folder first. The other way round, a failure here left a recorded
+	// upload behind whose ID the client was never given.
+	partsDir := h.multipartDir(uploadID)
+	err := os.MkdirAll(partsDir, 0755)
+	if err == nil {
+		err = syncUploadDir(h.engine.DataDir(), partsDir)
+	}
+	if err != nil {
+		_ = os.Remove(partsDir)
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
 	}
 
-	partsDir := h.multipartDir(uploadID)
-	if err := os.MkdirAll(partsDir, 0755); err != nil {
+	if err := h.multipartStore().CreateMultipartUpload(upload); err != nil {
+		_ = os.Remove(partsDir)
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
@@ -264,6 +274,18 @@ func (h *ObjectHandler) writePart(w http.ResponseWriter, body io.Reader, uploadI
 		}
 		return 0, "", false
 	}
+	// A part answered 200 is listed as stored, so it has to survive a power
+	// loss like an object does: its bytes here, its name after the rename.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		slog.Error("multipart: part could not be synced to disk",
+			"upload", uploadID, "part", partNum, "error", err)
+		if !writeNoSpace(w, err) {
+			writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
+		}
+		return 0, "", false
+	}
 	// Close before renaming, and check it: a deferred close would discard a
 	// write error that only surfaces on flush, leaving a short part on disk that
 	// the client believes was stored.
@@ -276,6 +298,16 @@ func (h *ObjectHandler) writePart(w http.ResponseWriter, body io.Reader, uploadI
 		}
 		return 0, "", false
 	}
+	// A part uploaded again replaces the earlier one only once it is safe: the
+	// upload's record still names that one until then.
+	// Two uploads of one part take turns, so that a failed one puts back what it
+	// replaced and not over what the other has stored since.
+	defer storage.LockObjectKey(".multipart", uploadID+"/"+strconv.Itoa(partNum))()
+	prev := tmpPath + ".prev"
+	hasPrev := os.Link(partPath, prev) == nil
+	if hasPrev {
+		defer os.Remove(prev)
+	}
 	if err := os.Rename(tmpPath, partPath); err != nil {
 		os.Remove(tmpPath)
 		slog.Error("multipart: part could not be moved into place",
@@ -284,7 +316,27 @@ func (h *ObjectHandler) writePart(w http.ResponseWriter, body io.Reader, uploadI
 		return 0, "", false
 	}
 
+	if err := durable.SyncDir(dir); err != nil {
+		if hasPrev {
+			_ = os.Rename(prev, partPath)
+		}
+		slog.Error("multipart: part directory could not be synced to disk",
+			"upload", uploadID, "part", partNum, "error", err)
+		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
+		return 0, "", false
+	}
+
 	return written, fmt.Sprintf("\"%s\"", hex.EncodeToString(hash.Sum(nil))), true
+}
+
+// syncUploadDir makes a new upload's directory survive a power loss. The names
+// are unique, so they are not worth remembering: only .multipart is.
+func syncUploadDir(dataDir, partsDir string) error {
+	staging := filepath.Dir(partsDir)
+	if err := durable.SyncDir(staging); err != nil {
+		return err
+	}
+	return durable.EnsureDir(dataDir, staging)
 }
 
 // completePart is one entry of a CompleteMultipartUpload part list.

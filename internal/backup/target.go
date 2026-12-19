@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 )
 
 type Target interface {
@@ -46,9 +47,15 @@ type LocalTarget struct {
 }
 
 func NewLocalTarget(basePath string) (*LocalTarget, error) {
-	if err := os.MkdirAll(basePath, backupDirMode); err != nil {
+	if err := durable.MkdirAll(basePath, backupDirMode); err != nil {
 		return nil, fmt.Errorf("create backup dir: %w", err)
 	}
+	// Made once per backup. Older backups may have been moved away since the
+	// last one, and their folders with them.
+	if abs, err := filepath.Abs(basePath); err == nil {
+		durable.Forget(abs)
+	}
+	durable.Forget(basePath)
 	return &LocalTarget{basePath: basePath}, nil
 }
 
@@ -66,20 +73,20 @@ func (t *LocalTarget) Write(bucket, key string, reader io.Reader, size int64) er
 	if !strings.HasPrefix(absPath, absBase+string(filepath.Separator)) {
 		return fmt.Errorf("path traversal detected")
 	}
-	return writeFileAtomic(absPath, func(w io.Writer) error {
+	return writeFileAtomic(absBase, absPath, func(w io.Writer) error {
 		_, err := io.Copy(w, reader)
 		return err
 	})
 }
 
 func (t *LocalTarget) WriteMetadata(fn func(io.Writer) error) error {
-	return writeFileAtomic(filepath.Join(t.basePath, metadataDir, MetadataFile), fn)
+	return writeFileAtomic(t.basePath, filepath.Join(t.basePath, metadataDir, MetadataFile), fn)
 }
 
 // writeFileAtomic writes through a temp file and renames it into place, so a
 // backup that fails part way leaves the previous copy of the file whole rather
 // than truncated.
-func writeFileAtomic(dst string, fn func(io.Writer) error) error {
+func writeFileAtomic(base, dst string, fn func(io.Writer) error) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, backupDirMode); err != nil {
 		return err
@@ -112,7 +119,10 @@ func writeFileAtomic(dst string, fn func(io.Writer) error) error {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	if err := durable.SyncDir(dir); err != nil {
+		return err
+	}
+	return durable.EnsureDir(base, dir)
 }
 
 func (t *LocalTarget) Close() error {

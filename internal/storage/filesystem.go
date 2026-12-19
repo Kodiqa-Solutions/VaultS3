@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 )
 
 // errIsDirectory is a read of a key whose path is a folder of other keys.
@@ -29,7 +32,7 @@ type FileSystem struct {
 func (fs *FileSystem) InvalidateBucketSize(bucket string) { fs.sizes.invalidate(bucket) }
 
 func NewFileSystem(dataDir string) (*FileSystem, error) {
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := durable.MkdirAll(dataDir, 0755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	return &FileSystem{dataDir: dataDir}, nil
@@ -50,7 +53,7 @@ func (fs *FileSystem) SetSyncDirs(on bool) { fs.noDirSync = !on }
 // leave committed metadata pointing at an empty or missing file.
 func (fs *FileSystem) writeFileAtomic(bucket, dst string, reader io.Reader) (int64, string, error) {
 	dir := filepath.Dir(dst)
-	tmpFile, err := os.CreateTemp(dir, ".vaults3-tmp-*")
+	tmpFile, err := createTempIn(dir)
 	if err != nil {
 		return 0, "", fmt.Errorf("create temp file: %w", err)
 	}
@@ -73,6 +76,14 @@ func (fs *FileSystem) writeFileAtomic(bucket, dst string, reader io.Reader) (int
 		return 0, "", fmt.Errorf("close temp file: %w", err)
 	}
 
+	// The directories on the way to it, before the rename: an error after it
+	// would fail a write that has already replaced the object. The temp file
+	// keeps them from being removed as empty meanwhile.
+	if err := fs.ensureDir(dir); err != nil {
+		os.Remove(tmpPath)
+		return 0, "", fmt.Errorf("sync object parent dirs: %w", err)
+	}
+
 	// Atomic rename. The file it replaces, if any, is measured just before,
 	// so the cached bucket size moves by the difference.
 	oldSize, existed := regularSize(dst)
@@ -86,7 +97,10 @@ func (fs *FileSystem) writeFileAtomic(bucket, dst string, reader io.Reader) (int
 		fs.sizes.adjust(bucket, written, 1)
 	}
 	if !fs.noDirSync {
-		if err := syncDirFn(dir); err != nil {
+		// Also an error when the directory is gone: a delete of this key has
+		// removed it with the file just now, and the caller must not record
+		// an object that has no data.
+		if err := durable.SyncDir(dir); err != nil {
 			return 0, "", fmt.Errorf("sync object dir: %w", err)
 		}
 	}
@@ -95,22 +109,60 @@ func (fs *FileSystem) writeFileAtomic(bucket, dst string, reader io.Reader) (int
 	return written, etag, nil
 }
 
-// syncFile and syncDirFn are variables so a test can observe that every write
-// path asks for durability. Nothing else replaces them.
-var (
-	syncFile  = (*os.File).Sync
-	syncDirFn = syncDir
-)
+// syncFile is a variable so a test can observe that every write path asks for
+// durability. Nothing else replaces it.
+var syncFile = (*os.File).Sync
 
-// syncDir fsyncs a directory so a rename into it survives a power loss.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
+// ensureDir makes the directories leading to dir survive a power loss, as
+// writeFileAtomic does for the file's own entry.
+func (fs *FileSystem) ensureDir(dir string) error {
+	if fs.noDirSync {
+		return nil
 	}
-	err = d.Sync()
-	if cerr := d.Close(); err == nil {
-		err = cerr
+	return durable.EnsureDir(fs.dataDir, dir)
+}
+
+// dirRetries bounds how often a write makes its directory again after a delete
+// cleaning up empty directories took it away. Each round needs another delete
+// to land in a window of microseconds.
+const dirRetries = 50
+
+// dirVanished reports whether err comes from a directory removed while it was
+// being used. macOS answers EINVAL for one whose removal is under way, and
+// MkdirAll answers EEXIST for one that went after it found it existing. A file
+// in the way gives ENOTDIR, or the same EEXIST on every try.
+func dirVanished(err error) bool {
+	return os.IsNotExist(err) || os.IsExist(err) || errors.Is(err, syscall.EINVAL)
+}
+
+// createTempIn makes dir and a temp file in it. Until the file is there the
+// directory is empty, and a delete of another key may remove it: that failed
+// the upload with a 500.
+func createTempIn(dir string) (*os.File, error) {
+	var f *os.File
+	var err error
+	for i := 0; i < dirRetries; i++ {
+		if err = os.MkdirAll(dir, 0755); err == nil {
+			f, err = os.CreateTemp(dir, ".vaults3-tmp-*")
+		}
+		if !dirVanished(err) {
+			return f, err
+		}
+	}
+	return nil, err
+}
+
+// makeDir creates a directory that has to survive a power loss while empty. A
+// delete cleaning up may remove it before it is synced, so that is retried.
+func (fs *FileSystem) makeDir(dir string) error {
+	var err error
+	for i := 0; i < dirRetries; i++ {
+		if err = os.MkdirAll(dir, 0755); err == nil {
+			err = fs.ensureDir(dir)
+		}
+		if !dirVanished(err) {
+			return err
+		}
 	}
 	return err
 }
@@ -260,7 +312,7 @@ func (fs *FileSystem) CreateBucketDir(bucket string) error {
 	if !ok {
 		return fmt.Errorf("storage: refusing bucket %q: it resolves outside the data directory", bucket)
 	}
-	return os.MkdirAll(p, 0755)
+	return fs.makeDir(p)
 }
 
 // DeleteBucketDir refuses an escaping name for the same reason CreateBucketDir
@@ -271,7 +323,7 @@ func (fs *FileSystem) DeleteBucketDir(bucket string) error {
 	if !ok {
 		return fmt.Errorf("storage: refusing to delete bucket %q: it resolves outside the data directory", bucket)
 	}
-	err := os.RemoveAll(p)
+	err := durable.RemoveTree(fs.dataDir, p)
 	fs.sizes.drop(bucket)
 	return err
 }
@@ -281,7 +333,7 @@ func (fs *FileSystem) PutObject(bucket, key string, reader io.Reader, size int64
 		// Create the directory so child objects nest under it. The marker holds
 		// no bytes and is tracked in the metadata store, so there is no file to
 		// collide with the child directory.
-		if err := os.MkdirAll(fs.objectPath(bucket, key), 0755); err != nil {
+		if err := fs.makeDir(fs.objectPath(bucket, key)); err != nil {
 			return 0, "", fmt.Errorf("create dir marker: %w", err)
 		}
 		io.Copy(io.Discard, reader) // drain any (empty) body
@@ -289,10 +341,6 @@ func (fs *FileSystem) PutObject(bucket, key string, reader io.Reader, size int64
 	}
 
 	objPath := fs.objectPath(bucket, key)
-
-	if err := os.MkdirAll(filepath.Dir(objPath), 0755); err != nil {
-		return 0, "", fmt.Errorf("create object dir: %w", err)
-	}
 
 	// Write to temp file first, then atomic rename to prevent corruption
 	return fs.writeFileAtomic(bucket, objPath, reader)
@@ -327,7 +375,7 @@ func (fs *FileSystem) DeleteObject(bucket, key string) error {
 		// directory must stay and only the marker's metadata is removed (by the
 		// caller); os.Remove refuses a non-empty directory, which we treat as
 		// success.
-		if err := os.Remove(fs.objectPath(bucket, key)); err != nil && !os.IsNotExist(err) {
+		if err := durable.RemoveDir(fs.dataDir, fs.objectPath(bucket, key)); err != nil && !os.IsNotExist(err) {
 			// "directory not empty" (children still present) is expected and fine.
 			return nil
 		}
@@ -352,7 +400,7 @@ func (fs *FileSystem) DeleteObject(bucket, key string) error {
 		if len(entries) > 0 {
 			break
 		}
-		os.Remove(dir)
+		_ = durable.RemoveDir(fs.dataDir, dir)
 		dir = filepath.Dir(dir)
 	}
 
@@ -474,10 +522,6 @@ func (fs *FileSystem) walkBucketSize(bucket string) (int64, int64, error) {
 func (fs *FileSystem) PutObjectVersion(bucket, key, versionID string, reader io.Reader, size int64) (int64, string, error) {
 	vPath := fs.versionPath(bucket, key, versionID)
 
-	if err := os.MkdirAll(filepath.Dir(vPath), 0755); err != nil {
-		return 0, "", fmt.Errorf("create version dir: %w", err)
-	}
-
 	// The version file is written beside its final path and renamed in, the
 	// same as PutObject. Writing it in place truncated an existing version
 	// (the null version is rewritten on every PUT to a suspended bucket) the
@@ -524,7 +568,7 @@ func (fs *FileSystem) DeleteObjectVersion(bucket, key, versionID string) error {
 		if len(entries) > 0 {
 			break
 		}
-		os.Remove(dir)
+		_ = durable.RemoveDir(fs.dataDir, dir)
 		dir = filepath.Dir(dir)
 	}
 

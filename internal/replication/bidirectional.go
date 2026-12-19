@@ -367,10 +367,15 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 	}
 
 	// Write object locally
-	written, etag, err := w.engine.PutObject(change.Bucket, change.Key, getResp.Body, getResp.ContentLength)
+	// The key's lock is held from the file to its record, as an S3 upload holds
+	// it: a delete from another node must not find the one without the other.
+	body := storage.NewBodyLock(change.Bucket, change.Key, getResp.Body, getResp.ContentLength)
+	defer body.Release()
+	written, etag, err := w.engine.PutObject(change.Bucket, change.Key, body, getResp.ContentLength)
 	if err != nil {
 		return fmt.Errorf("put object locally: %w", err)
 	}
+	body.Hold()
 	if getResp.ContentLength >= 0 && written != getResp.ContentLength {
 		return fmt.Errorf("fetched %d of %d bytes", written, getResp.ContentLength)
 	}
@@ -527,10 +532,15 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 			return nil // the version was deleted there since
 		}
 		defer func() { _ = resp.Body.Close() }()
-		written, etag, err := w.engine.PutObjectVersion(change.Bucket, change.Key, change.VersionID, resp.Body, resp.ContentLength)
+		// The key's lock is held from the file to its record, as an S3 upload holds
+		// it: a delete from another node must not find the one without the other.
+		body := storage.NewBodyLock(change.Bucket, storage.VersionLockKey(change.Key, change.VersionID), resp.Body, resp.ContentLength)
+		defer body.Release()
+		written, etag, err := w.engine.PutObjectVersion(change.Bucket, change.Key, change.VersionID, body, resp.ContentLength)
 		if err != nil {
 			return fmt.Errorf("put version locally: %w", err)
 		}
+		body.Hold()
 		if (resp.ContentLength >= 0 && written != resp.ContentLength) || (change.Size > 0 && written != change.Size) {
 			if derr := w.engine.DeleteObjectVersion(change.Bucket, change.Key, change.VersionID); derr != nil {
 				slog.Warn("bidirectional: could not remove a short version's data", "bucket", change.Bucket, "key", change.Key, "version", change.VersionID, "error", derr)

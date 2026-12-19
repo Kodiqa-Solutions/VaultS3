@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 )
 
 // Manager ties an Embedder to an Index and owns persistence. It is the entry
@@ -78,7 +80,7 @@ func (m *Manager) Save() error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(m.path), 0755); err != nil {
+	if err := durable.MkdirAll(filepath.Dir(m.path), 0755); err != nil {
 		return err
 	}
 	tmp := m.path + ".tmp"
@@ -91,11 +93,19 @@ func (m *Manager) Save() error {
 		os.Remove(tmp)
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, m.path)
+	if err := os.Rename(tmp, m.path); err != nil {
+		return err
+	}
+	return durable.SyncDir(filepath.Dir(m.path))
 }
 
 func (m *Manager) load() error {

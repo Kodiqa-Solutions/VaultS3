@@ -64,6 +64,19 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.18
+
+Built with Go 1.26.12 for five security fixes. Nothing to migrate, and rolling
+back to 5.0.17 is safe. New folders are now synced to disk before a write is
+answered, and so is every part of a multipart upload. On our test machine
+multipart uploads were about 20% slower for it, and small uploads showed no
+measurable difference. A disk with slow syncs will notice the parts more.
+
+With erasure coding on, an object whose key ends in `/` is now always an empty
+folder marker, as without erasure coding. If you stored data of one block or more
+under such a key, copy it to another key before you upgrade: it cannot be read
+afterwards, and new uploads like that are refused.
+
 ## Upgrading to 5.0.17
 
 A security rebuild with Go 1.26.11 for a bug that let a client crash the

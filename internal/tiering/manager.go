@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Kodiqa-Solutions/VaultS3/internal/durable"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
@@ -259,7 +260,7 @@ func (m *Manager) migrateToCol(bucket, key string) error {
 		// As the engine's own delete does: folders the key leaves empty go,
 		// or a later object named after one ("a" once "a/b" moved) cannot be
 		// written.
-		removeEmptyParents(filepath.Dir(hotPath), filepath.Dir(m.hotEngine.ObjectPath(bucket, "x")))
+		removeEmptyParents(m.hotEngine.DataDir(), filepath.Dir(hotPath), filepath.Dir(m.hotEngine.ObjectPath(bucket, "x")))
 		return nil
 	}
 	// What was moved aside is not the copied file. Anything but a regular
@@ -297,6 +298,10 @@ func (m *Manager) repairColdRecord(bucket, key string) {
 	if fi, err := os.Lstat(hp); err != nil || !fi.Mode().IsRegular() {
 		return
 	}
+	if err := m.syncHotEntry(hp); err != nil {
+		slog.Warn("tiering could not sync a hot copy, keeping the cold one", "bucket", bucket, "key", key, "error", err)
+		return
+	}
 	if err := m.store.SetObjectTier(bucket, key, "hot"); err == nil {
 		slog.Info("tiering: a record marked cold had its data in the hot tier, marked hot", "bucket", bucket, "key", key)
 		m.dropColdCopy(bucket, key)
@@ -314,11 +319,21 @@ func (m *Manager) invalidateSizes(bucket string) {
 	}
 }
 
+// syncHotEntry makes the name of a file placed in the hot tier, and of the
+// directories leading to it, survive a power loss.
+func (m *Manager) syncHotEntry(hotPath string) error {
+	dir := filepath.Dir(hotPath)
+	if err := durable.SyncDir(dir); err != nil {
+		return err
+	}
+	return durable.EnsureDir(m.hotEngine.DataDir(), dir)
+}
+
 // removeEmptyParents removes dir and its parents while they are empty, up to
 // but not including stop (the bucket directory).
-func removeEmptyParents(dir, stop string) {
+func removeEmptyParents(root, dir, stop string) {
 	for dir != stop && strings.HasPrefix(dir, stop+string(filepath.Separator)) {
-		if err := os.Remove(dir); err != nil {
+		if err := durable.RemoveDir(root, dir); err != nil {
 			return
 		}
 		dir = filepath.Dir(dir)
@@ -397,6 +412,9 @@ func (m *Manager) MigrateToHot(bucket, key string) error {
 		if err := os.MkdirAll(hotPath, 0o755); err != nil {
 			return err
 		}
+		if err := durable.EnsureDir(m.hotEngine.DataDir(), hotPath); err != nil {
+			return err
+		}
 		if meta.Tier == "cold" {
 			if err := m.store.SetObjectTier(bucket, key, "hot"); err != nil {
 				return err
@@ -415,7 +433,11 @@ func (m *Manager) MigrateToHot(bucket, key string) error {
 		}
 		if meta.Tier == "cold" {
 			// Data is in both tiers and the record says cold: the hot file is
-			// newer than the move (written since), so it is the object.
+			// newer than the move (written since), so it is the object. Or a
+			// restore stopped after putting it there, before it was synced.
+			if err := m.syncHotEntry(hotPath); err != nil {
+				return err
+			}
 			m.store.SetObjectTier(bucket, key, "hot")
 			m.dropColdCopy(bucket, key)
 			return nil
@@ -470,13 +492,23 @@ func (m *Manager) MigrateToHot(bucket, key string) error {
 	// removeOwn takes the restored file away only while it is still the
 	// restore's own (still linked to the temp file): a PUT that landed since
 	// has replaced it, and its data must stay.
-	removeOwn := func() {
+	removeHot := func() {
 		tfi, terr := os.Stat(tmpName)
 		hfi, herr := os.Lstat(hotPath)
 		if terr == nil && herr == nil && os.SameFile(tfi, hfi) {
 			os.Remove(hotPath)
 		}
+	}
+	removeOwn := func() {
+		removeHot()
 		m.dropColdCopy(bucket, key)
+	}
+	// The cold copy is dropped below, so the restored file's name has to be
+	// safe first: a power loss could otherwise lose both. On an error the
+	// object stays where it was, in the cold tier, for the next attempt.
+	if err := m.syncHotEntry(hotPath); err != nil {
+		removeHot()
+		return err
 	}
 	cur, cerr := m.store.GetObjectMeta(bucket, key)
 	if cerr != nil || cur == nil || cur.DeleteMarker {

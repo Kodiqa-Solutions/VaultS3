@@ -644,24 +644,33 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 			if versioning == "Suspended" {
 				versionID = nullVersionID
 			}
-			written, etag, err = h.engine.PutObjectVersion(bucket, key, versionID, body, -1)
-			part.Close()
-			if err != nil {
-				fail(key, err)
-				continue
-			}
-			meta := metadata.ObjectMeta{
-				Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written,
-				LastModified: now, VersionID: versionID, IsLatest: true,
-			}
-			if err := h.recordNewLatestVersion(meta); err != nil {
-				// The metadata writes used to be discarded and the file reported
-				// stored. Bytes with no record are an orphan, which the reclaim
-				// scan later deletes, so the upload is undone and reported failed.
-				if derr := h.engine.DeleteObjectVersion(bucket, key, versionID); derr != nil {
-					slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+			// Held from the file to its record, as an S3 upload holds it: a
+			// delete from another node must not find the one without the other.
+			stored := func() bool {
+				defer storage.LockObjectKeyShared(bucket, storage.VersionLockKey(key, versionID))()
+				written, etag, err = h.engine.PutObjectVersion(bucket, key, versionID, body, -1)
+				part.Close()
+				if err != nil {
+					fail(key, err)
+					return false
 				}
-				fail(key, err)
+				meta := metadata.ObjectMeta{
+					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written,
+					LastModified: now, VersionID: versionID, IsLatest: true,
+				}
+				if err := h.recordNewLatestVersion(meta); err != nil {
+					// The metadata writes used to be discarded and the file reported
+					// stored. Bytes with no record are an orphan, which the reclaim
+					// scan later deletes, so the upload is undone and reported failed.
+					if derr := h.engine.DeleteObjectVersion(bucket, key, versionID); derr != nil {
+						slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+					}
+					fail(key, err)
+					return false
+				}
+				return true
+			}()
+			if !stored {
 				continue
 			}
 			// A null version from before versioning lived at the plain path;
@@ -675,23 +684,30 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, versionID)
 			}
 		} else {
-			written, etag, err = h.engine.PutObject(bucket, key, body, -1)
-			part.Close()
-			if err != nil {
-				fail(key, err)
-				continue
-			}
-			if err := h.store.PutObjectMeta(metadata.ObjectMeta{
-				Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written, LastModified: now,
-			}); err != nil {
-				// The plain path may have held an older object whose bytes are now
-				// overwritten, so they cannot be restored. Removing the new bytes
-				// at least keeps an object with no record from lingering, and the
-				// failure is reported instead of a success.
-				if derr := h.engine.DeleteObject(bucket, key); derr != nil {
-					slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+			stored := func() bool {
+				defer storage.LockObjectKeyShared(bucket, key)()
+				written, etag, err = h.engine.PutObject(bucket, key, body, -1)
+				part.Close()
+				if err != nil {
+					fail(key, err)
+					return false
 				}
-				fail(key, fmt.Errorf("record metadata: %w", err))
+				if err := h.store.PutObjectMeta(metadata.ObjectMeta{
+					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written, LastModified: now,
+				}); err != nil {
+					// The plain path may have held an older object whose bytes are now
+					// overwritten, so they cannot be restored. Removing the new bytes
+					// at least keeps an object with no record from lingering, and the
+					// failure is reported instead of a success.
+					if derr := h.engine.DeleteObject(bucket, key); derr != nil {
+						slog.Warn("could not remove the bytes of an upload whose metadata failed", "bucket", bucket, "key", key, "error", derr)
+					}
+					fail(key, fmt.Errorf("record metadata: %w", err))
+					return false
+				}
+				return true
+			}()
+			if !stored {
 				continue
 			}
 			if h.onReplication != nil {

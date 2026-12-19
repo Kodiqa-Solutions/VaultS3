@@ -44,6 +44,14 @@ func retryable(err error) bool {
 	return true // network / I/O errors are transient
 }
 
+// lockedError: the object here must not be replaced, however often it is tried.
+type lockedError string
+
+func (e lockedError) Error() string {
+	return fmt.Sprintf("the object %q here is under object lock and is not replaced", string(e))
+}
+func (lockedError) Retryable() bool { return false }
+
 // withRetry runs fn, retrying transient failures with exponential backoff.
 func withRetry(label string, fn func() error) error {
 	var err error
@@ -386,6 +394,11 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	if reason := unsafeKey(o.Key); reason != "" {
 		return fmt.Errorf("refusing source key %q: %s", o.Key, reason)
 	}
+	// A migration may run into a bucket that is in use here.
+	if cur, err := m.store.GetObjectMeta(bucket, o.Key); err == nil && cur != nil &&
+		(cur.LegalHold || (cur.RetentionMode != "" && cur.RetentionUntil > time.Now().UTC().Unix())) {
+		return lockedError(o.Key)
+	}
 	obj, err := src.GetObject(bucket, o.Key)
 	if err != nil {
 		return err
@@ -398,10 +411,17 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	}
 	// Stream straight from the source response into the local engine — no
 	// buffering of the whole object in memory.
-	written, etag, err := m.engine.PutObject(bucket, o.Key, obj.Body, size)
+	// The key's lock is held from the file to its record, as an S3 upload holds
+	// it: a delete from another node must not find the one without the other.
+	// With the length the source sent, not the listed one: past a wrong one it
+	// could still stall.
+	body := storage.NewBodyLock(bucket, o.Key, obj.Body, obj.Size)
+	defer body.Release()
+	written, etag, err := m.engine.PutObject(bucket, o.Key, body, size)
 	if err != nil {
 		return err
 	}
+	body.Hold()
 	ct := obj.ContentType
 	if ct == "" {
 		ct = "application/octet-stream"

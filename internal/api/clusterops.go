@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -293,15 +294,226 @@ func (h *APIHandler) ClusterObjectDeleteHandler(secret string) http.HandlerFunc 
 		if bucket != "" && key != "" && h.engine != nil && storage.KeyProblem(key) == "" {
 			// best-effort throughout; a missing file is the expected case on the
 			// nodes that never held this object
-			version := r.URL.Query().Get("version")
-			if version != "" {
-				_ = h.engine.DeleteObjectVersion(bucket, key, version)
-			} else {
-				_ = h.engine.DeleteObject(bucket, key)
-			}
-			h.copies.Forget(bucket, key, version)
+			h.reapLocalCopy(bucket, key, r.URL.Query().Get("version"))
 		}
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// reapLocalCopy removes this node's data file of a deleted object, or of one
+// version, unless the key has been written again since.
+//
+// The delete is sent after the client got its answer, so a client that then
+// writes the key through this node can be done before it arrives. Removing
+// whatever file was there took the new object's data, here before it was copied
+// anywhere and on the other nodes the same way: the write was acknowledged and
+// lost, with its record still listing it.
+//
+// So the record is read first, after catching up with the leader and under the
+// key's lock, which a write under way holds until its record is committed.
+// While it cannot be told whose the file is, it stays and is judged again
+// later: one left behind only takes up space, one removed is gone.
+func (h *APIHandler) reapLocalCopy(bucket, key, version string) {
+	r := reapRequest{bucket: bucket, key: key, version: version, since: time.Now()}
+	if h.tryReap(r) != reapDone {
+		h.reapLater(r)
+	}
+}
+
+// reapRequest names a data file to remove if its object is still deleted.
+type reapRequest struct {
+	bucket, key, version string
+	since                time.Time
+}
+
+type reapResult int
+
+const (
+	reapDone   reapResult = iota // removed, or not to be removed
+	reapWait                     // this key cannot be judged yet
+	reapUnsure                   // the bucket's metadata cannot be read
+)
+
+func (h *APIHandler) tryReap(r reapRequest) (res reapResult) {
+	// It also runs outside a request, where a panic would end the server.
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("removing the data of an object deleted on another node failed", "bucket", r.bucket, "key", r.key, "panic", p)
+			res = reapUnsure
+		}
+	}()
+	// Not waited for: a client's write holds it for as long as its upload takes.
+	unlock, ok := storage.TryLockObjectKey(r.bucket, storage.VersionLockKey(r.key, r.version))
+	if !ok {
+		return reapWait
+	}
+	defer unlock()
+
+	// A file the key's current object owns stays, even one recorded as another
+	// object's (metadata.CopyIndex): two uploads racing here can leave the
+	// record wrong, and reads and replica repair deal with a stale copy.
+	owner, err := h.ownerOfFile(r.bucket, r.key, r.version)
+	if errors.Is(err, errFileUnknown) {
+		return reapWait
+	}
+	if err != nil {
+		return reapUnsure
+	}
+	if owner != nil {
+		return reapDone
+	}
+	if r.version != "" {
+		_ = h.engine.DeleteObjectVersion(r.bucket, r.key, r.version)
+	} else {
+		_ = h.engine.DeleteObject(r.bucket, r.key)
+	}
+	h.copies.Forget(r.bucket, r.key, r.version)
+	return reapDone
+}
+
+// errFileUnknown: a plain file that may or may not be the null version's.
+var errFileUnknown = errors.New("cannot tell which object the file holds")
+
+// ownerOfFile returns the record of the object whose data is the key's plain
+// file (version "") or that version's file, nil if there is none, and an error
+// if that cannot be told. Every version is looked up: active-active replication
+// stores one again under the ID it had.
+func (h *APIHandler) ownerOfFile(bucket, key, version string) (*metadata.ObjectMeta, error) {
+	meta, err := h.store.GetObjectMetaConsistent(bucket, key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		return nil, err
+	}
+	if err == nil && meta == nil {
+		return nil, errors.New("no answer")
+	}
+	if err == nil && meta.VersionID == version {
+		if meta.DeleteMarker {
+			return nil, nil
+		}
+		return meta, nil
+	}
+	if err != nil && version == "" {
+		return nil, nil
+	}
+	// The version may be behind a newer one. The plain file may hold the null
+	// version's data, if that was written before versioning was enabled.
+	versionID := version
+	if version == "" {
+		versionID = "null"
+	}
+	get := h.store.GetObjectVersion
+	if c, ok := h.store.(interface {
+		GetObjectVersionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error)
+	}); ok {
+		get = c.GetObjectVersionConsistent
+	}
+	found, err := get(bucket, key, versionID)
+	if errors.Is(err, metadata.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if found == nil {
+		return nil, errors.New("no answer")
+	}
+	if found.DeleteMarker {
+		return nil, nil
+	}
+	if version == "" {
+		if rc, _, err := h.engine.GetObjectVersion(bucket, key, "null"); err == nil {
+			_ = rc.Close()
+			return nil, nil // it has a file of its own
+		}
+		// Or its own file has not arrived here yet, and the plain one is the
+		// object it replaced.
+		recorded, _, known := h.copies.Entry(bucket, key, "")
+		if !known {
+			return nil, errFileUnknown
+		}
+		if recorded != found.ETag {
+			return nil, nil
+		}
+	}
+	return found, nil
+}
+
+// reapQueue holds the deletes that could not be judged yet. It is kept in
+// memory: what a restart loses is left to `storage reclaim`.
+type reapQueue struct {
+	mu      sync.Mutex
+	waiting []reapRequest
+	running bool
+}
+
+const (
+	maxWaitingReaps = 100_000
+	maxReapAge      = time.Hour
+)
+
+// reapRetryDelay is the pause between two passes over the queue. A variable for
+// the tests.
+var reapRetryDelay = 5 * time.Second
+
+func (h *APIHandler) reapLater(r reapRequest) {
+	q := &h.reaps
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.waiting) >= maxWaitingReaps {
+		leftBehind(r)
+		return
+	}
+	q.waiting = append(q.waiting, r)
+	if !q.running {
+		q.running = true
+		go h.runReaps()
+	}
+}
+
+func leftBehind(r reapRequest) {
+	slog.Warn("left the data of an object deleted on another node on this disk, `storage reclaim` removes it",
+		"bucket", r.bucket, "key", r.key, "version", r.version)
+}
+
+func (h *APIHandler) runReaps() {
+	q := &h.reaps
+	for {
+		time.Sleep(reapRetryDelay)
+		q.mu.Lock()
+		batch := q.waiting
+		q.waiting = nil
+		q.mu.Unlock()
+
+		var left []reapRequest
+		// Each try of a bucket whose metadata cannot be read waits for it, so
+		// one a pass is enough.
+		unsure := map[string]bool{}
+		for _, r := range batch {
+			res := reapUnsure
+			if !unsure[r.bucket] {
+				res = h.tryReap(r)
+			}
+			switch {
+			case res == reapDone:
+				continue
+			case res == reapUnsure:
+				unsure[r.bucket] = true
+			}
+			if time.Since(r.since) > maxReapAge {
+				leftBehind(r)
+				continue
+			}
+			left = append(left, r)
+		}
+
+		q.mu.Lock()
+		q.waiting = append(left, q.waiting...)
+		if len(q.waiting) == 0 {
+			q.waiting, q.running = nil, false
+			q.mu.Unlock()
+			return
+		}
+		q.mu.Unlock()
 	}
 }
 
@@ -333,13 +545,22 @@ func (h *APIHandler) ClusterObjectDeleteBatchHandler(secret string) http.Handler
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		// Each key waits for the leader once, and waiting together they share
+		// the round trips.
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 16)
 		for _, key := range req.Keys {
 			if key == "" || storage.KeyProblem(key) != "" {
 				continue
 			}
-			_ = h.engine.DeleteObject(req.Bucket, key)
-			h.copies.Forget(req.Bucket, key, "")
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer func() { <-slots; wg.Done() }()
+				h.reapLocalCopy(req.Bucket, key, "")
+			}()
 		}
+		wg.Wait()
 		w.WriteHeader(http.StatusOK)
 	}
 }

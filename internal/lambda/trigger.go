@@ -256,6 +256,9 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			contentType = "application/octet-stream"
 		}
 
+		// Held from the file to its record, as an S3 upload holds it: a delete from
+		// another node must not find the one without the other.
+		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
 		written, etag, err := m.engine.PutObject(job.trigger.OutputBucket, outputKey, bytes.NewReader(responseBody), int64(len(responseBody)))
 		if err != nil {
 			slog.Error("lambda error storing output", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)

@@ -268,6 +268,9 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 // which means such an object is being replaced rather than kept.
 func (h *ObjectHandler) demoteCurrent(bucket, key, newVersionID string) (replacedPlain bool, err error) {
 	old, gerr := h.store.GetObjectMeta(bucket, key)
+	if errors.Is(gerr, metadata.ErrShardUnavailable) {
+		return false, gerr // there may be a version to keep
+	}
 	if gerr != nil || old == nil {
 		return false, nil
 	}
