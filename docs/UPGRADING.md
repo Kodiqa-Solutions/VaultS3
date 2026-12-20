@@ -64,6 +64,23 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.19
+
+Nothing to migrate, and rolling back to 5.0.18 is safe. In a bucket with
+versioning suspended, a key ending in `/` is now always an empty folder marker. If
+you stored data under such a key, copy it to another key and delete the original
+before you upgrade: it cannot be read afterwards.
+
+- **Cluster: do not delete folder markers (`a/`) in buckets with versioning
+  suspended until every node runs 5.0.19.** A node that still runs 5.0.18 and
+  handles such a delete destroys the object `a`, object lock or not.
+- **The first incremental backup after the upgrade copies everything once**: it now
+  compares each object with the one in the target, and older copies lack the date.
+- **`storage reclaim --apply` deletes files again.** Run it without `--apply` first
+  and look at the list.
+- With versioning, the virus scanner now scans every uploaded version, and
+  quarantines infected ones. In quarantine their name ends with the version ID.
+
 ## Upgrading to 5.0.18
 
 Built with Go 1.26.12 for five security fixes. Nothing to migrate, and rolling

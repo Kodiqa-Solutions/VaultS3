@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
 // Manager creates, inspects, and restores bucket snapshots.
@@ -195,16 +196,12 @@ func (m *Manager) Restore(bucket, id string) (*RestoreResult, error) {
 		if want == "" {
 			want = "null"
 		}
-		if _, err := m.store.GetObjectVersion(bucket, e.Key, want); err != nil {
+		if err := m.makeCurrent(bucket, e.Key, want); err != nil {
 			if versionMissing(err) {
 				res.Skipped++ // version no longer present
 			} else {
 				res.fail(e.Key, err)
 			}
-			continue
-		}
-		if err := m.store.SetLatestVersion(bucket, e.Key, want); err != nil {
-			res.fail(e.Key, err)
 			continue
 		}
 		res.Reverted++
@@ -225,6 +222,15 @@ func (m *Manager) Restore(bucket, id string) (*RestoreResult, error) {
 	return res, nil
 }
 
+// makeCurrent makes a version of the key its current one.
+func (m *Manager) makeCurrent(bucket, key, versionID string) error {
+	defer storage.LockCommit(bucket, key)()
+	if _, err := metadata.VersionConsistent(m.store, bucket, key, versionID); err != nil {
+		return err
+	}
+	return m.store.SetLatestVersion(bucket, key, versionID) // fails if it has gone since
+}
+
 // versionMissing tells a version that is gone from a store that could not
 // answer. The store reports the first as a plain "not found" error.
 func versionMissing(err error) bool {
@@ -237,15 +243,30 @@ func versionMissing(err error) bool {
 // hideBehindDeleteMarker does what a versioned delete does: the current
 // object becomes a non-latest version, adopted as the "null" version when it
 // predates versioning, and a delete marker becomes the latest.
-func (m *Manager) hideBehindDeleteMarker(bucket string, o metadata.ObjectMeta) error {
-	old := o
-	old.Bucket = bucket
-	if old.VersionID == "" {
-		old.VersionID = "null"
+//
+// The record is read now, not taken from the listing the restore began with:
+// a lock set on the object since would have been undone.
+func (m *Manager) hideBehindDeleteMarker(bucket string, listed metadata.ObjectMeta) error {
+	defer storage.LockCommit(bucket, listed.Key)()
+	cur, err := m.store.GetObjectMetaConsistent(bucket, listed.Key)
+	if errors.Is(err, metadata.ErrRecordNotFound) {
+		return nil // deleted meanwhile
 	}
-	old.IsLatest = false
-	if err := m.store.PutObjectVersion(old); err != nil {
-		return fmt.Errorf("demote current version: %w", err)
+	if err != nil {
+		return fmt.Errorf("read the current version: %w", err)
+	}
+	o := *cur
+	if o.DeleteMarker {
+		return nil
+	}
+	if o.VersionID == "" {
+		// Any other is marked by PutObjectVersion below.
+		old := o
+		old.VersionID = "null"
+		old.IsLatest = false
+		if err := m.store.PutObjectVersion(old); err != nil {
+			return fmt.Errorf("demote current version: %w", err)
+		}
 	}
 	dm := metadata.ObjectMeta{
 		Bucket: bucket, Key: o.Key, VersionID: metadata.NewVersionID(o.VersionID),

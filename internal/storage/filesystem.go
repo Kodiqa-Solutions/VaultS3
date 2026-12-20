@@ -336,7 +336,10 @@ func (fs *FileSystem) PutObject(bucket, key string, reader io.Reader, size int64
 		if err := fs.makeDir(fs.objectPath(bucket, key)); err != nil {
 			return 0, "", fmt.Errorf("create dir marker: %w", err)
 		}
-		io.Copy(io.Discard, reader) // drain any (empty) body
+		// Drain any (empty) body. Its error may be a check made at its end.
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			return 0, "", fmt.Errorf("write dir marker: %w", err)
+		}
 		return 0, emptyContentETag, nil
 	}
 
@@ -519,7 +522,21 @@ func (fs *FileSystem) walkBucketSize(bucket string) (int64, int64, error) {
 	return totalSize, count, err
 }
 
+// NoVersionFile reports the null version of a folder marker ("a/"), which has no
+// file. Its path would be that of the null version of the object "a", whose data
+// writing or deleting the marker then destroyed. Other version IDs are used
+// once, so they cannot meet there. Readers fall back to the plain marker.
+func NoVersionFile(key, versionID string) bool {
+	return versionID == "null" && IsDirMarker(key)
+}
+
 func (fs *FileSystem) PutObjectVersion(bucket, key, versionID string, reader io.Reader, size int64) (int64, string, error) {
+	if NoVersionFile(key, versionID) {
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			return 0, "", fmt.Errorf("write version: %w", err)
+		}
+		return 0, emptyContentETag, nil
+	}
 	vPath := fs.versionPath(bucket, key, versionID)
 
 	// The version file is written beside its final path and renamed in, the
@@ -534,6 +551,9 @@ func (fs *FileSystem) PutObjectVersion(bucket, key, versionID string, reader io.
 }
 
 func (fs *FileSystem) GetObjectVersion(bucket, key, versionID string) (ReadSeekCloser, int64, error) {
+	if NoVersionFile(key, versionID) {
+		return nil, 0, fmt.Errorf("folder marker %s has no version file: %w", key, os.ErrNotExist)
+	}
 	vPath := fs.versionPath(bucket, key, versionID)
 
 	info, err := os.Stat(vPath)
@@ -550,6 +570,9 @@ func (fs *FileSystem) GetObjectVersion(bucket, key, versionID string) (ReadSeekC
 }
 
 func (fs *FileSystem) DeleteObjectVersion(bucket, key, versionID string) error {
+	if NoVersionFile(key, versionID) {
+		return nil
+	}
 	vPath := fs.versionPath(bucket, key, versionID)
 	oldSize, existed := regularSize(vPath)
 	err := os.Remove(vPath)

@@ -284,3 +284,5 @@ func TestReclaimStillHandlesKeysContainingDots(t *testing.T) {
 		t.Fatalf("orphans=%d, want 1 — dotted filenames must stay reclaimable", rep.Orphans)
 	}
 }
+
+func (fakeLookup) Names(string, func(key, version string)) error { return nil }

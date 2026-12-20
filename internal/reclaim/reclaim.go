@@ -26,10 +26,14 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
 // versionsDir is the per-bucket subdirectory holding non-current versions, laid
@@ -94,6 +98,8 @@ type Lookup interface {
 	// HasUpload reports whether an in-progress multipart upload still exists.
 	// Multipart state is node-local (issue #32), so this is a local answer.
 	HasUpload(uploadID string) Presence
+	// Names calls fn with the key and version of every record of a bucket.
+	Names(bucket string, fn func(key, version string)) error
 }
 
 // Orphan is a single reclaimable path.
@@ -151,6 +157,11 @@ const maxSamples = 20
 
 // Options configures a scan.
 type Options struct {
+	// SkipBuckets are left alone.
+	SkipBuckets []string
+	// IsBucket says whether a folder of DataDir is a bucket. Others hold
+	// something else, the metadata database for one, and are never touched.
+	IsBucket func(name string) bool
 	// DataDir is the root holding <bucket>/... and .multipart/.
 	DataDir string
 	// MinAge protects recently written files from the write-then-commit race.
@@ -210,7 +221,7 @@ func Run(opts Options, look Lookup) (*Report, error) {
 		if name == multipartDir {
 			if len(only) == 0 {
 				scanMultipart(filepath.Join(opts.DataDir, name), cutoff, look, rep)
-				flushDeletions(rep, "")
+				flushDeletions(rep, "", cutoff, look)
 			}
 			continue
 		}
@@ -222,8 +233,11 @@ func Run(opts Options, look Lookup) (*Report, error) {
 		if len(only) > 0 && !only[name] {
 			continue
 		}
+		if slices.Contains(opts.SkipBuckets, name) || (opts.IsBucket != nil && !opts.IsBucket(name)) {
+			continue
+		}
 		scanBucket(filepath.Join(opts.DataDir, name), name, cutoff, look, rep)
-		flushDeletions(rep, name)
+		flushDeletions(rep, name, cutoff, look)
 	}
 
 	finish(rep, nowFn().Sub(start))
@@ -391,17 +405,11 @@ func record(rep *Report, bucket string, o Orphan, d fs.DirEntry, cutoff time.Tim
 	o.Bytes = uint64(info.Size())
 	o.ModTime = info.ModTime()
 
-	rep.Orphans++
-	rep.OrphanBytes += o.Bytes
-	rep.ByBucket[bucket] += o.Bytes
-	rep.Samples = append(rep.Samples, o)
-
-	if !rep.DryRun {
-		if rep.pending == nil {
-			rep.pending = map[string][]Orphan{}
-		}
-		rep.pending[bucket] = append(rep.pending[bucket], o)
+	// Counted once the bucket's scan is finished (flushDeletions).
+	if rep.pending == nil {
+		rep.pending = map[string][]Orphan{}
 	}
+	rep.pending[bucket] = append(rep.pending[bucket], o)
 }
 
 // flushDeletions removes the orphans found in one bucket, once its scan has
@@ -411,20 +419,88 @@ func record(rep *Report, bucket string, o Orphan, d fs.DirEntry, cutoff time.Tim
 // delete from: the metadata source that went silent may hold the very entry that
 // makes one of these files live. That bucket keeps its data and is reported as
 // incomplete (the issue #47 rule: only delete what is positively understood).
-func flushDeletions(rep *Report, bucket string) {
+func flushDeletions(rep *Report, bucket string, cutoff time.Time, look Lookup) {
 	orphans := rep.pending[bucket]
 	delete(rep.pending, bucket)
+	if !bucketIncomplete(rep, bucket) {
+		orphans = withoutNamed(rep, bucket, orphans, look)
+	}
+	for _, o := range orphans {
+		rep.Orphans++
+		rep.OrphanBytes += o.Bytes
+		rep.ByBucket[bucket] += o.Bytes
+		rep.Samples = append(rep.Samples, o)
+	}
 	if rep.DryRun || bucketIncomplete(rep, bucket) {
 		return
 	}
 	for _, o := range orphans {
-		if err := os.Remove(o.Path); err != nil {
+		// The scan may have taken long: the key may have been written again.
+		unlock, ok := storage.TryLockObjectKey(bucket, storage.VersionLockKey(o.Key, o.Version))
+		if !ok {
+			continue
+		}
+		if !stillOrphan(o, bucket, cutoff, look) {
+			unlock()
+			continue
+		}
+		err := os.Remove(o.Path)
+		unlock()
+		if err != nil {
 			rep.Errors = append(rep.Errors, o.Path+": "+err.Error())
 			continue
 		}
 		rep.Deleted++
 		rep.DeletedBytes += o.Bytes
 	}
+}
+
+// withoutNamed leaves out the files a record names in other letters than their
+// path: "a//b" from an old version is at a/b, and on a disk that ignores case
+// "Foo/x" may be in foo. Looked up by path alone they had no record.
+func withoutNamed(rep *Report, bucket string, orphans []Orphan, look Lookup) []Orphan {
+	if bucket == "" || len(orphans) == 0 {
+		return orphans
+	}
+	place := func(key, version string) string {
+		return strings.ToLower(path.Join("/", key)) + "\x00" + version
+	}
+	named := make(map[string]bool, len(orphans))
+	for _, o := range orphans {
+		named[place(o.Key, o.Version)] = false
+	}
+	if err := look.Names(bucket, func(key, version string) {
+		for _, v := range []string{version, ""} { // a null version may be at the plain path
+			if _, ok := named[place(key, v)]; ok && (v == version || version == "null") {
+				named[place(key, v)] = true
+			}
+		}
+	}); err != nil {
+		rep.Errors = append(rep.Errors, bucket+": "+err.Error())
+		markUnknown(rep, bucket)
+		return nil
+	}
+	left := orphans[:0]
+	for _, o := range orphans {
+		if !named[place(o.Key, o.Version)] {
+			left = append(left, o)
+		}
+	}
+	return left
+}
+
+func stillOrphan(o Orphan, bucket string, cutoff time.Time, look Lookup) bool {
+	fi, err := os.Lstat(o.Path)
+	if err != nil || !fi.ModTime().Before(cutoff) {
+		return false
+	}
+	switch {
+	case o.Upload != "":
+		return look.HasUpload(o.Upload) == Absent
+	case o.Version != "":
+		return look.HasVersion(bucket, o.Key, o.Version) == Absent
+	}
+	return look.HasObject(bucket, o.Key) == Absent
 }
 
 // finish trims the sample list to the largest few and stamps the duration.

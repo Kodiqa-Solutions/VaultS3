@@ -199,9 +199,15 @@ func (p *PackedEngine) appendFrame(frame []byte) (uint32, int64, error) {
 	}
 	p.activeSize += int64(len(frame))
 	if p.activeSize >= p.volMaxSize {
-		p.activeFile.Close()
+		// The next one first: with the full one closed and no other to take its
+		// place (no descriptors, no space), every read and write of it failed
+		// until a restart. It can grow a little more, and the next frame tries
+		// again.
+		full := p.activeFile
 		if err := p.openVolume(p.activeID + 1); err != nil {
-			return 0, 0, err
+			slog.Warn("packed: could not start the next volume, going on with the full one", "volume", p.activeID, "error", err)
+		} else if err := full.Close(); err != nil {
+			slog.Warn("packed: closing a full volume", "error", err)
 		}
 	}
 	return volID, off, nil
@@ -246,6 +252,10 @@ func (p *PackedEngine) Compact(minDeadRatio float64) (int64, error) {
 	p.mu.Lock()
 	activeID := p.activeID
 	p.mu.Unlock()
+	// Frames in the volumes below may still be on their way into the index.
+	// Wait for those; a later one goes into a later volume.
+	p.compactMu.Lock()
+	p.compactMu.Unlock() //nolint:staticcheck // a barrier, not a critical section
 
 	// Live frames + live bytes per sealed volume, from the index.
 	type ref struct {
@@ -375,12 +385,18 @@ func (p *PackedEngine) PutObject(bucket, key string, reader io.Reader, size int6
 	etag := fmt.Sprintf("\"%x\"", h)
 	frame := zstdEncoder.EncodeAll(data, nil)
 
-	volID, off, err := p.appendFrame(frame)
+	// Held from the frame to its place in the index: a compaction in between
+	// found a volume without this object, and removed it.
+	err = func() error {
+		p.compactMu.RLock()
+		defer p.compactMu.RUnlock()
+		volID, off, err := p.appendFrame(frame)
+		if err != nil {
+			return err
+		}
+		return p.putLoc(bucket, key, blobLoc{Vol: volID, Off: off, CLen: int64(len(frame)), Size: int64(len(data)), ETag: etag, MTime: time.Now().Unix()})
+	}()
 	if err != nil {
-		return 0, "", err
-	}
-	loc := blobLoc{Vol: volID, Off: off, CLen: int64(len(frame)), Size: int64(len(data)), ETag: etag, MTime: time.Now().Unix()}
-	if err := p.putLoc(bucket, key, loc); err != nil {
 		return 0, "", err
 	}
 	// Remove any stale individual file from a previous (large) write of this key.

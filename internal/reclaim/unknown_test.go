@@ -160,3 +160,5 @@ func TestAnsweredBucketsStillReclaim(t *testing.T) {
 		t.Fatal("data in the unreadable bucket was deleted")
 	}
 }
+
+func (partialUnknown) Names(string, func(key, version string)) error { return nil }

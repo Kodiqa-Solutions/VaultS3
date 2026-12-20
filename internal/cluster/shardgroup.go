@@ -349,5 +349,7 @@ func (rt *ShardRuntime) Stop(shard int) error {
 // LeaderCaughtUp waits, once per term, until this shard leader has applied
 // every entry committed before it took over (see Node.leaderCaughtUp).
 func (g *ShardGroup) LeaderCaughtUp(timeout time.Duration) error {
-	return g.catchUp.caughtUp(g.raft, timeout)
+	// Consistent reads of a shard are made on its leader, so nobody waits for
+	// an index it names (see Node.nameARealIndex).
+	return g.catchUp.caughtUp(g.raft, timeout, nil)
 }

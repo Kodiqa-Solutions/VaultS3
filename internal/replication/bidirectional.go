@@ -270,7 +270,11 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 		return nil
 	}
 	// Check for conflict with local state
-	localMeta, err := w.store.GetObjectMeta(change.Bucket, change.Key)
+	localMeta, err := w.store.GetObjectMetaConsistent(change.Bucket, change.Key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		// Tried again later: it may be locked, or newer than the change.
+		return fmt.Errorf("read the local object: %w", err)
+	}
 	// Object lock holds against a replicated write or delete as against any
 	// other: a locked object is not replaced or removed.
 	if err == nil && localMeta != nil && objectLocked(localMeta) {
@@ -287,7 +291,25 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 		if localMeta.VectorClock != nil {
 			localVC, _ := ParseVectorClock(localMeta.VectorClock)
 			ordering := localVC.Compare(change.VectorClock)
-			if ordering == Concurrent || ordering == HappenedAfter {
+			// A key created again after its delete starts with a fresh clock,
+			// which says nothing about that delete. Replayed after a restart,
+			// it removed the new object: one made later is a conflict too.
+			at, made := change.Timestamp/1e9, writtenAt(localMeta)
+			own := writtenOnlyBy(localVC, change.SiteID)
+			if own && at <= made || at == made && ordering == HappenedBefore {
+				// Deleted and made again since, or deleted within the same
+				// second, or with a clock that was set back? The log does not
+				// say, the peer does.
+				resp, err := w.fetchObject(ctx, peer, change.Bucket, change.Key, "")
+				if err != nil {
+					return err
+				}
+				if resp != nil {
+					_ = resp.Body.Close()
+					return nil // it still has the object: the delete was of an older one
+				}
+			}
+			if !own && (ordering == Concurrent || ordering == HappenedAfter || at < made) {
 				// Conflict: local has a concurrent or newer write
 				localEntry := ChangeEntry{
 					Bucket:      change.Bucket,
@@ -297,13 +319,23 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 					VectorClock: localVC,
 					ETag:        localMeta.ETag,
 					Size:        localMeta.Size,
-					Timestamp:   localMeta.LastModified * 1e9, // convert to nanos
+					Timestamp:   writtenAt(localMeta) * 1e9, // convert to nanos
 				}
 				winner := w.resolver.Resolve(localEntry, change)
 				if winner.SiteID == w.siteID {
 					return nil // keep local version
 				}
 			}
+		}
+
+		unlock := storage.LockCommit(change.Bucket, change.Key)
+		defer unlock()
+		cur, cerr := w.store.GetObjectMetaConsistent(change.Bucket, change.Key)
+		if cerr != nil && !errors.Is(cerr, metadata.ErrRecordNotFound) {
+			return fmt.Errorf("read the local object: %w", cerr)
+		}
+		if !sameRecord(localMeta, cur) || (cur != nil && objectLocked(cur)) {
+			return errors.New("the object was changed here meanwhile") // decided anew on the next try
 		}
 
 		// Apply the delete. Metadata goes first, so a failure leaves the
@@ -323,6 +355,20 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 		// Local object exists — check for conflict
 		localVC, _ := ParseVectorClock(localMeta.VectorClock)
 		ordering := localVC.Compare(change.VectorClock)
+		at, made := change.Timestamp/1e9, writtenAt(localMeta)
+		switch {
+		case writtenOnlyBy(localVC, change.SiteID):
+			// Nothing to resolve: what is fetched is the object that site has
+			// now. Only a change from before it is not worth the transfer.
+			if ordering == HappenedAfter && at >= made {
+				ordering = HappenedBefore
+			}
+		case at > 0 && (ordering == HappenedBefore && at < made || ordering == HappenedAfter && at > made):
+			// A key made again after its delete starts with a fresh clock, below
+			// that of an older write on another site that carries the old one
+			// on. So when the clocks and the times disagree, it is a conflict.
+			ordering = Concurrent
+		}
 
 		switch ordering {
 		case HappenedAfter:
@@ -337,7 +383,7 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 				VectorClock: localVC,
 				ETag:        localMeta.ETag,
 				Size:        localMeta.Size,
-				Timestamp:   localMeta.LastModified * 1e9,
+				Timestamp:   writtenAt(localMeta) * 1e9,
 			}
 			winner := w.resolver.Resolve(localEntry, change)
 			if winner.SiteID == w.siteID {
@@ -370,12 +416,33 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 	// The key's lock is held from the file to its record, as an S3 upload holds
 	// it: a delete from another node must not find the one without the other.
 	body := storage.NewBodyLock(change.Bucket, change.Key, getResp.Body, getResp.ContentLength)
+	body.Check = func() error { // locked during the transfer
+		cur, err := w.store.GetObjectMetaConsistent(change.Bucket, change.Key)
+		if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+			return fmt.Errorf("read the object lock: %w", err)
+		}
+		if err == nil && cur != nil && objectLocked(cur) {
+			return errLockedHere
+		}
+		// Written, or deleted, here during the transfer: the decision was made
+		// about another object. The change is tried again and decided anew.
+		if !sameRecord(localMeta, cur) {
+			return errors.New("the object was changed here during the transfer")
+		}
+		return nil
+	}
 	defer body.Release()
 	written, etag, err := w.engine.PutObject(change.Bucket, change.Key, body, getResp.ContentLength)
+	if err == nil {
+		err = body.Hold()
+	}
+	if errors.Is(err, errLockedHere) {
+		slog.Warn("bidirectional: skipping a change to an object locked meanwhile", "bucket", change.Bucket, "key", change.Key)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("put object locally: %w", err)
 	}
-	body.Hold()
 	if getResp.ContentLength >= 0 && written != getResp.ContentLength {
 		return fmt.Errorf("fetched %d of %d bytes", written, getResp.ContentLength)
 	}
@@ -387,13 +454,30 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 		mergedVC = mergedVC.Merge(localVC)
 	}
 
+	// Deletes are compared with the object's own time on its site, not that of its
+	// arrival (LastModified): a delete made
+	// while it was still being copied here looked older than the copy, and was
+	// left to the conflict rules, which kept it. And not that of the change: the
+	// peer sends the object as it is now, which can have been deleted and made
+	// again since. After a restart every change is replayed, and the old delete
+	// then looked newer than the new object and removed it.
+	origin := change.Timestamp / 1e9
+	if t, err := http.ParseTime(getResp.Header.Get("Last-Modified")); err == nil {
+		origin = t.Unix()
+	} else if localMeta != nil {
+		origin = max(origin, writtenAt(localMeta))
+	}
+	arrived := time.Now().Unix()
 	meta := metadata.ObjectMeta{
 		Bucket:       change.Bucket,
 		Key:          change.Key,
 		ETag:         etag,
 		Size:         written,
-		LastModified: time.Now().Unix(),
+		LastModified: arrived,
 		VectorClock:  mergedVC.Bytes(),
+	}
+	if origin > 0 {
+		meta.OriginTime, meta.OriginArrived = origin, arrived
 	}
 	headersToMeta(getResp.Header, &meta, false)
 	// The data is on disk but nothing lists it until this succeeds, so a
@@ -403,6 +487,18 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 	}
 
 	return nil
+}
+
+// writtenOnlyBy reports an object that came from a site and was never written on
+// another: that site alone knows what became of it.
+func writtenOnlyBy(vc VectorClock, site string) bool { return len(vc) == 1 && vc[site] > 0 }
+
+// writtenAt is when an object was written on the site it comes from.
+func writtenAt(m *metadata.ObjectMeta) int64 {
+	if m.OriginTime > 0 && m.OriginArrived == m.LastModified {
+		return m.OriginTime
+	}
+	return m.LastModified
 }
 
 // fetchObject GETs an object, or one version of it, from a peer. A nil
@@ -509,8 +605,18 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 			"bucket", change.Bucket, "key", change.Key, "versioning", versioning)
 		return nil
 	}
-	if existing, err := w.store.GetObjectVersion(change.Bucket, change.Key, change.VersionID); err == nil && existing != nil {
-		return nil
+	// Up to date with the cluster: after a restart every change is replayed, and
+	// a version this node had not heard of yet was stored again without the
+	// lock set on it since.
+	have := func() (bool, error) {
+		v, err := metadata.VersionConsistent(w.store, change.Bucket, change.Key, change.VersionID)
+		if errors.Is(err, metadata.ErrRecordNotFound) {
+			return false, nil
+		}
+		return v != nil, err
+	}
+	if known, err := have(); known || err != nil {
+		return err
 	}
 
 	meta := metadata.ObjectMeta{
@@ -535,12 +641,24 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 		// The key's lock is held from the file to its record, as an S3 upload holds
 		// it: a delete from another node must not find the one without the other.
 		body := storage.NewBodyLock(change.Bucket, storage.VersionLockKey(change.Key, change.VersionID), resp.Body, resp.ContentLength)
+		body.Check = func() error {
+			known, err := have()
+			if known {
+				return errVersionKnown
+			}
+			return err
+		}
 		defer body.Release()
 		written, etag, err := w.engine.PutObjectVersion(change.Bucket, change.Key, change.VersionID, body, resp.ContentLength)
+		if err == nil {
+			err = body.Hold()
+		}
+		if errors.Is(err, errVersionKnown) {
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("put version locally: %w", err)
 		}
-		body.Hold()
 		if (resp.ContentLength >= 0 && written != resp.ContentLength) || (change.Size > 0 && written != change.Size) {
 			if derr := w.engine.DeleteObjectVersion(change.Bucket, change.Key, change.VersionID); derr != nil {
 				slog.Warn("bidirectional: could not remove a short version's data", "bucket", change.Bucket, "key", change.Key, "version", change.VersionID, "error", derr)
@@ -565,7 +683,13 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 		}
 	}
 
-	cur, _ := w.store.GetObjectMeta(change.Bucket, change.Key)
+	if change.DeleteMarker { // a version with data holds it through its body
+		defer storage.LockCommit(change.Bucket, change.Key)()
+	}
+	cur, err := w.store.GetObjectMetaConsistent(change.Bucket, change.Key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		return fmt.Errorf("read the current version: %w", err)
+	}
 	meta.IsLatest = newerThanCurrent(meta, cur)
 	if meta.IsLatest && cur != nil && cur.VersionID == "" && !cur.DeleteMarker {
 		// An object written before versioning was enabled is the null
@@ -680,6 +804,20 @@ func WithSyncReader(r *http.Request, may SyncReader) *http.Request {
 // maxSyncBatch caps how many change log entries one sync answer carries. It is
 // a variable so a test can lower it instead of writing a thousand entries.
 var maxSyncBatch = 1000
+
+var (
+	errLockedHere   = errors.New("the object here is under object lock")
+	errVersionKnown = errors.New("the version is here already")
+)
+
+// sameRecord reports whether the object a change was decided on is still there
+// as it was, or still missing.
+func sameRecord(before, now *metadata.ObjectMeta) bool {
+	if before == nil || now == nil {
+		return before == nil && now == nil
+	}
+	return metadata.SameObject(before, now) && bytes.Equal(before.VectorClock, now.VectorClock)
+}
 
 // objectLocked reports whether object lock forbids replacing or removing the
 // object: a legal hold, or retention that has not expired.

@@ -6,6 +6,77 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.19] - 2026-12-20
+### Security
+- **In a bucket with versioning suspended, writing or deleting the folder marker
+  `a/` no longer destroys the object `a`**, object lock or not. 5.0.18 fixed this
+  for buckets without versioning and for erasure coding. A folder marker with
+  content is refused in such a bucket.
+- **Object lock is also kept when its state cannot be read for a moment** (a
+  cluster without a leader). Migration, active-active replication, lambda output,
+  dashboard uploads and the delete of a null version took that for "not locked",
+  also on a node that had fallen behind or was restoring a snapshot. Uploads,
+  migration and replication check the lock again when all data has arrived, and
+  the virus scanner keeps a locked object where it is (its copy still goes to
+  quarantine).
+- **Setting a retention, a legal hold or tags on a cluster node that has fallen
+  behind answers 503 (retry).** It wrote its old record back, which could undo a
+  lock set a moment before.
+- **A migration no longer replaces an existing object in a bucket with
+  versioning.** It damaged the object's history and could overwrite a locked older
+  version. The object is reported as failed; new keys are copied as before.
+
+### Fixed
+- A new folder is synced before a write is answered also when a delete removed a
+  folder of the same name at that moment.
+- A local backup target with no `path` is an error again. 5.0.18 wrote the backup
+  into the working directory and reported it completed.
+- A dashboard upload of content under a name ending in `/` is refused instead of
+  answered as stored and lost, except in a bucket with versioning enabled.
+- **Deleting the newest version, or a delete marker, makes the version before it
+  current again.** When the key had an object from before versioning, that oldest
+  content came back instead.
+- **Uploads, deletes, and lock and tag changes of one key no longer mix.** A tag
+  change could put the previous object's record over new data, a lock set while an
+  upload ended was lost, and a delete could leave an object that lists and cannot
+  be read.
+- **A new version or delete marker no longer undoes a lock set a moment before on
+  the version it follows**, over S3, in the dashboard, by lifecycle rules and by the
+  restore of a snapshot.
+- `If-Match` and `If-None-Match` also count for copies and multipart uploads, which
+  ignored them, and a deleted key in a bucket with versioning counts as free.
+- On a cluster, a copy whose source is only on another node works. It failed, or
+  could store the content of the object the source had replaced.
+- On a cluster, a read of an object just written, whose data is not here yet, asks
+  the client to retry. A cluster that had just formed answered "not found".
+- On a cluster, an object written while the cluster was forming, or just before a
+  node joined, is found on whichever node has it. It was "not found" until the
+  replica repair had run, up to 10 minutes later.
+- On a cluster, a node that was behind could read old records as current, and miss
+  a legal hold, after the leader had been restarted from a snapshot.
+- Turning on encryption for a bucket on a cluster no longer waits the full 10
+  seconds each time.
+- A cluster node restarted from a snapshot serves reads at once. It answered 503
+  until something was written. Background jobs no longer crash a node that is
+  restoring a snapshot.
+- **`storage reclaim` finds orphaned files again.** It reported none. It looks only
+  into existing buckets, and asks the cluster before it removes anything.
+- Virus scanner: it scans and removes exactly the uploaded version, never a clean
+  object that replaced it meanwhile, and quarantined objects can be read.
+- Dashboard uploads, migrated objects and lambda output get the bucket's default
+  retention.
+- Backups: a folder marker no longer makes the whole backup fail, and incremental
+  backups include objects that came in with an older date.
+- Active-active replication: deletes are applied on the other site, and an upload
+  made while a change of the same key is on its way is kept. So is an object that
+  was deleted and then uploaded again, also when a site restarts and reads all
+  changes again.
+- Small-file packing: compaction could remove an object being stored, and one
+  failure to start a new volume file stopped all small objects until a restart.
+- Re-encrypting old objects no longer overwrites an upload made meanwhile.
+- A migration reports content under a key ending in `/` as failed. It was counted as
+  copied, and lost.
+
 ## [5.0.18] - 2026-12-19
 ### Security
 - **Built with Go 1.26.12 and golang.org/x/net 0.64.0** for GO-2026-7037,

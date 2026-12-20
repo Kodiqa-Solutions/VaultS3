@@ -69,6 +69,7 @@ type APIHandler struct {
 	traceBroadcaster   *TraceBroadcaster
 	s3Auth             *s3auth.Authenticator
 	onReplication      ReplicationFunc
+	beforeDelete       func(metadata.ObjectMeta)               // sees the record of an unversioned object about to be deleted
 	clusterProxy       ClusterProxyFunc                        // proxy a single-object request to its owner (download/delete)
 	clusterOwner       func(bucket, key string) (string, bool) // owner API addr for placement (upload); ("",false) if local
 	clusterSelfID      string                                  // this node's cluster ID ("" if single-node)
@@ -807,3 +808,7 @@ func nonAdminRoute(method, path string) bool {
 	}
 	return false
 }
+
+// SetBeforeDelete wires a look at the record of an unversioned object that is
+// about to be deleted, for what replication needs to know of it.
+func (h *APIHandler) SetBeforeDelete(fn func(metadata.ObjectMeta)) { h.beforeDelete = fn }

@@ -112,7 +112,17 @@ func (h *APIHandler) handleReencrypt(w http.ResponseWriter, r *http.Request) {
 				// One at a time on purpose. Reading a legacy object materialises it,
 				// which is the very cost being removed, so fanning out would multiply
 				// exactly the memory this migration exists to stop paying.
-				if err := lf.RewriteObject(b.Name, obj.Key); err != nil {
+				// Nobody may replace the object while its old bytes are read and
+				// written back. An upload under way holds the lock for as long
+				// as it takes, and leaves nothing to rewrite.
+				unlock, ok := storage.TryLockObjectKey(b.Name, obj.Key)
+				if !ok {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("%s/%s: is being written, run again", b.Name, obj.Key))
+					continue
+				}
+				err = lf.RewriteObject(b.Name, obj.Key)
+				unlock()
+				if err != nil {
 					rep.Errors = append(rep.Errors, fmt.Sprintf("%s/%s: rewrite: %v", b.Name, obj.Key, err))
 					continue
 				}

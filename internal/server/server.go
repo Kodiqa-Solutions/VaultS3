@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -167,6 +168,7 @@ type Server struct {
 	replWorker           *replication.Worker
 	biDirWorker          *replication.BiDirectionalWorker
 	replicationFunc      func(eventType, bucket, key string, size int64, etag, versionID string)
+	deleteClocks         *replication.DeleteClocks // active-active only
 	searchIndex          *search.Index
 	eventBus             *api.EventBus
 	traceBus             *api.TraceBroadcaster
@@ -750,6 +752,11 @@ func New(cfg *config.Config) (*Server, error) {
 			}()
 		}
 		reapOne = func(bucket, key, versionID string) {
+			// No node has a file for it, and one that still runs 5.0.18 removed
+			// the file of the object "a" for the marker "a/".
+			if storage.NoVersionFile(key, versionID) {
+				return
+			}
 			for id, addr := range clusterProxy.NodeAddrs() {
 				if id == reapSelf || addr == "" {
 					continue
@@ -930,6 +937,7 @@ func New(cfg *config.Config) (*Server, error) {
 		// Last resort for a read whose metadata is here but whose data has not been
 		// replicated to this node yet (issue #42).
 		s3h.SetDataHolderFallback(failoverProxy.ForwardToDataHolder)
+		s3h.SetCopyFetcher(copyFetcher(engine, clusterProxy.NodeAddrs, cfg))
 	} else if clusterProxy != nil {
 		s3h.SetClusterProxy(func(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
 			if requiresLeaderRead(r, bucket, key) {
@@ -1052,6 +1060,7 @@ func New(cfg *config.Config) (*Server, error) {
 	// Shared so both the S3 handler and the dashboard API handler enqueue
 	// replication events — dashboard uploads/deletes must replicate too (issue #10).
 	var replicationFunc func(eventType, bucket, key string, size int64, etag, versionID string)
+	var deleteClocks *replication.DeleteClocks // active-active only
 	if cfg.Replication.Enabled && len(cfg.Replication.Peers) > 0 {
 		// Register peer access keys so replication header is only trusted from peers
 		var peerKeys []string
@@ -1068,6 +1077,8 @@ func New(cfg *config.Config) (*Server, error) {
 			biDirWorker = replication.NewBiDirectionalWorker(metaStore, engine, cfg.Replication)
 			changeLog := biDirWorker.ChangeLog()
 			siteID := biDirWorker.SiteID()
+			deleteClocks = &replication.DeleteClocks{}
+			s3h.SetBeforeDelete(deleteClocks.Remember)
 			replicationFunc = func(eventType, bucket, key string, size int64, etag, versionID string) {
 				if versionID != "" {
 					recordVersionChange(metaStore, changeLog, bucket, key, versionID)
@@ -1077,16 +1088,38 @@ func New(cfg *config.Config) (*Server, error) {
 				if eventType == "s3:ObjectRemoved:Delete" {
 					evtType = "delete"
 				}
+				if evtType == "delete" {
+					changeLog.Record(bucket, key, evtType, etag, size, deleteClocks.Take(bucket, key, siteID))
+					return
+				}
 				vc := replication.NewVectorClock()
 				vc.Increment(siteID)
-				// Also store the vector clock on the object metadata
-				if meta, err := store.GetObjectMeta(bucket, key); err == nil {
+				// Also store the vector clock on the object metadata, unless the
+				// key was written again since: that write records its own.
+				func() {
+					defer storage.LockCommit(bucket, key)()
+					meta, err := metaStore.GetObjectMetaConsistent(bucket, key)
+					known := err == nil
+					if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+						// Without the leader the clock here has to do. The change
+						// must not be sent with one below the object's own: the
+						// other site would skip it for good as an older one.
+						meta, err = metaStore.GetObjectMeta(bucket, key)
+					}
+					if err != nil || meta == nil || meta.VersionID != "" {
+						return
+					}
 					existingVC, _ := replication.ParseVectorClock(meta.VectorClock)
 					vc = existingVC.Merge(vc)
 					vc.Increment(siteID)
+					if !known || meta.ETag != etag {
+						return // not this write's record, or none to write back
+					}
 					meta.VectorClock = vc.Bytes()
-					store.PutObjectMeta(*meta)
-				}
+					if err := metaStore.PutObjectMeta(*meta); err != nil {
+						slog.Warn("active-active: could not record an object's clock", "bucket", bucket, "key", key, "error", err)
+					}
+				}()
 				changeLog.Record(bucket, key, evtType, etag, size, vc)
 			}
 			slog.Info("active-active replication enabled",
@@ -1180,8 +1213,9 @@ func New(cfg *config.Config) (*Server, error) {
 			cfg.Scanner.WebhookURL, cfg.Scanner.Workers,
 			cfg.Scanner.TimeoutSecs, cfg.Scanner.QuarantineBucket,
 			cfg.Scanner.FailClosed, cfg.Scanner.MaxScanSizeBytes, 256)
-		s3h.SetScanFunc(func(bucket, key string, size int64) {
-			scanWorker.Scan(bucket, key, size)
+		scanWorker.SetReaper(reapOne)
+		s3h.SetScanFunc(func(bucket, key string, size int64, versionID, etag string) {
+			scanWorker.Scan(scanner.ScanJob{Bucket: bucket, Key: key, Size: size, VersionID: versionID, ETag: etag})
 		})
 	}
 
@@ -1261,6 +1295,7 @@ func New(cfg *config.Config) (*Server, error) {
 		replWorker:           replWorker,
 		biDirWorker:          biDirWorker,
 		replicationFunc:      replicationFunc,
+		deleteClocks:         deleteClocks,
 		searchIndex:          searchIdx,
 		eventBus:             eventBus,
 		traceBus:             api.NewTraceBroadcaster(),
@@ -1321,6 +1356,9 @@ func (s *Server) Run() error {
 	}
 	if s.replicationFunc != nil {
 		apiHandler.SetReplicationFunc(s.replicationFunc)
+		if s.deleteClocks != nil {
+			apiHandler.SetBeforeDelete(s.deleteClocks.Remember)
+		}
 	}
 	// Cluster object routing: dashboard uploads place each file on its hash owner,
 	// and downloads/deletes proxy to the owner — so dashboard data is consistent

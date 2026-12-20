@@ -3,11 +3,14 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
@@ -45,6 +48,8 @@ type reclaimLookup struct {
 // data as junk.
 func presence(found bool, err error) reclaim.Presence {
 	switch {
+	case errors.Is(err, metadata.ErrRecordNotFound):
+		return reclaim.Absent // the store says so with an error, which hid every orphan
 	case err != nil:
 		return reclaim.Unknown
 	case found:
@@ -56,12 +61,30 @@ func presence(found bool, err error) reclaim.Presence {
 
 func (l reclaimLookup) HasObject(bucket, key string) reclaim.Presence {
 	m, err := l.store.GetObjectMeta(bucket, key)
-	return presence(m != nil, err)
+	p := presence(m != nil, err)
+	if p == reclaim.Absent {
+		// This node may only be behind: ask again once it has caught up.
+		m, err = l.store.GetObjectMetaConsistent(bucket, key)
+		p = presence(m != nil, err)
+	}
+	return p
 }
 
 func (l reclaimLookup) HasVersion(bucket, key, versionID string) reclaim.Presence {
-	m, err := l.store.GetObjectVersion(bucket, key, versionID)
-	return presence(m != nil, err)
+	// The versions of the folder name "a/" are kept in the same place as those
+	// of the object "a": a file is garbage when neither has it.
+	for _, k := range []string{key, key + "/"} {
+		m, err := l.store.GetObjectVersion(bucket, k, versionID)
+		p := presence(m != nil, err)
+		if p == reclaim.Absent {
+			m, err = metadata.VersionConsistent(l.store, bucket, k, versionID)
+			p = presence(m != nil, err)
+		}
+		if p != reclaim.Absent {
+			return p
+		}
+	}
+	return reclaim.Absent
 }
 
 func (l reclaimLookup) HasUpload(uploadID string) reclaim.Presence {
@@ -87,12 +110,52 @@ func (h *APIHandler) reclaimOptions(r *http.Request) (reclaim.Options, error) {
 	if h.engine != nil {
 		dataDir = h.engine.DataDir()
 	}
+	var skip []string
+	if h.cfg != nil && h.cfg.Scanner.QuarantineBucket != "" {
+		// Before 5.0.19 quarantined files had no record, and are no garbage.
+		skip = append(skip, h.cfg.Scanner.QuarantineBucket)
+	}
 	return reclaim.Options{
+		SkipBuckets: skip,
+		IsBucket: func(name string) bool {
+			if h.serverFolder(filepath.Join(dataDir, name)) {
+				return false
+			}
+			return h.store.BucketExists(name)
+		},
 		DataDir: dataDir,
 		MinAge:  minAge,
 		DryRun:  q.Get("apply") != "true",
 		Buckets: uniqueNonEmpty(q["bucket"]),
 	}, nil
+}
+
+// serverFolder reports whether a folder is, or holds, or lies in one the server
+// keeps something other than buckets in.
+func (h *APIHandler) serverFolder(dir string) bool {
+	if h.cfg == nil {
+		return false
+	}
+	others := []string{h.cfg.Storage.MetadataDir, h.cfg.Cluster.DataDir, h.cfg.Tiering.ColdDataDir}
+	others = append(others, h.cfg.Erasure.DataDirs...)
+	for _, t := range h.cfg.Backup.Targets {
+		others = append(others, t.Path)
+	}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return true
+	}
+	within := func(p, root string) bool { return p == root || strings.HasPrefix(p, root+string(filepath.Separator)) }
+	for _, o := range others {
+		if o == "" {
+			continue
+		}
+		o, err := filepath.Abs(o)
+		if err != nil || within(o, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // runLocalReclaim scans this node only.
@@ -257,5 +320,36 @@ func (h *APIHandler) ClusterReclaimHandler(secret string) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, rep)
+	}
+}
+
+func (l reclaimLookup) Names(bucket string, fn func(key, version string)) error {
+	after := ""
+	for {
+		page, more, err := l.store.ListLatestObjects(bucket, "", after, 1000)
+		if err != nil {
+			return err
+		}
+		for _, o := range page {
+			fn(o.Key, o.VersionID)
+			after = o.Key
+		}
+		if !more || len(page) == 0 {
+			break
+		}
+	}
+	key, version := "", ""
+	for {
+		page, more, err := l.store.ListObjectVersions(bucket, "", key, version, 1000)
+		if err != nil {
+			return err
+		}
+		for _, v := range page {
+			fn(v.Key, v.VersionID)
+			key, version = v.Key, v.VersionID
+		}
+		if !more || len(page) == 0 {
+			return nil
+		}
 	}
 }

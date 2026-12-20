@@ -472,3 +472,42 @@ func TestPullSkipsAKeyThatCannotBeStored(t *testing.T) {
 		t.Errorf("cursor %d, want 2", w.peerCursors["p"])
 	}
 }
+
+// lateLockStore answers the first read of an object's record, and then as if it
+// had been locked, or could not be read, during the transfer.
+type lateLockStore struct {
+	metadata.StoreAPI
+	reads int
+	then  func() (*metadata.ObjectMeta, error)
+}
+
+func (s *lateLockStore) GetObjectMetaConsistent(b, k string) (*metadata.ObjectMeta, error) {
+	if s.reads++; s.reads > 1 {
+		return s.then()
+	}
+	return s.StoreAPI.GetObjectMetaConsistent(b, k)
+}
+
+func TestPullChecksTheLockAgainAfterTheTransfer(t *testing.T) {
+	change := ChangeEntry{Bucket: "b", Key: "k", EventType: "put", SiteID: "remote", VectorClock: VectorClock{"remote": 5}, Seq: 1}
+	for name, c := range map[string]struct {
+		then  func() (*metadata.ObjectMeta, error)
+		retry bool
+	}{
+		"held meanwhile": {func() (*metadata.ObjectMeta, error) { return &metadata.ObjectMeta{LegalHold: true}, nil }, false},
+		"cannot tell":    {func() (*metadata.ObjectMeta, error) { return nil, metadata.ErrShardUnavailable }, true},
+	} {
+		local := newSite(t)
+		local.put(t, "b", "k", "kept")
+		srv := syncPeerServer(t, []ChangeEntry{change}, nil)
+		w := NewBiDirectionalWorker(&lateLockStore{StoreAPI: local.store, then: c.then}, local.engine, config.ReplicationConfig{
+			SiteID: "local", Peers: []config.ReplicationPeer{{Name: "p", URL: srv.URL}},
+		})
+		if err := w.applyRemoteChange(context.Background(), w.peers["p"], change); (err != nil) != c.retry {
+			t.Errorf("%s: %v, want an error: %v", name, err, c.retry)
+		}
+		if got, _ := local.read(t, "b", "k"); got != "kept" {
+			t.Errorf("%s: the object was replaced: %q", name, got)
+		}
+	}
+}

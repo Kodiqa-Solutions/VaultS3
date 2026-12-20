@@ -239,7 +239,9 @@ curl http://localhost:9000/api/v1/backups -H "Authorization: Bearer <token>"
 curl -X POST http://localhost:9000/api/v1/backups/trigger -H "Authorization: Bearer <token>"
 ```
 
-Incremental backups only copy objects modified since the last successful backup. Full backups mirror the complete object store.
+Incremental backups copy objects modified since the last successful backup, and objects whose copy in the target is missing or differs in size or date. Full backups copy the complete object store.
+
+In the target every object is a file at `<bucket>/<key>`. When a file and a folder would need the same name (the objects `a` and `a/b`), the object is stored as `a.vaults3-object`: remove that ending when you restore it.
 
 ## Git-like Versioning
 

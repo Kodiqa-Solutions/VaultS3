@@ -94,3 +94,88 @@ func TestStalledSourceDoesNotLockTheKey(t *testing.T) {
 		t.Error("the key was locked while the source stalled")
 	}
 }
+
+// lockingStore puts an object under legal hold, or stops answering, after the
+// first look at it.
+type lockingStore struct {
+	metadata.StoreAPI
+	reads int
+	then  func() (*metadata.ObjectMeta, error)
+}
+
+func (s *lockingStore) GetObjectMetaConsistent(b, k string) (*metadata.ObjectMeta, error) {
+	if s.reads++; s.reads > 1 {
+		return s.then()
+	}
+	return s.StoreAPI.GetObjectMetaConsistent(b, k)
+}
+
+func TestMigrateChecksTheLockAgainBeforeReplacing(t *testing.T) {
+	url := stubS3(t, map[string][]byte{"b/k": []byte("source")})
+	for name, then := range map[string]func() (*metadata.ObjectMeta, error){
+		"held meanwhile": func() (*metadata.ObjectMeta, error) { return &metadata.ObjectMeta{LegalHold: true}, nil },
+		"cannot tell":    func() (*metadata.ObjectMeta, error) { return nil, metadata.ErrShardUnavailable },
+	} {
+		store, eng := newLocal(t)
+		if err := store.CreateBucket("b"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := eng.PutObject("b", "k", strings.NewReader("here"), 4); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(&lockingStore{StoreAPI: store, then: then}, eng)
+		if err := m.copyOne(newSource(url, "a", "s", "us-east-1", 5, true), "b", ObjectInfo{Key: "k", Size: 6}); err == nil {
+			t.Errorf("%s: the copy succeeded", name)
+		}
+		if size, err := eng.ObjectSize("b", "k"); err != nil || size != 4 {
+			t.Errorf("%s: the object was replaced (%d bytes, %v)", name, size, err)
+		}
+	}
+}
+
+// In a bucket with versioning a key that is new here is copied, and one that
+// exists keeps its history.
+func TestMigrateIntoABucketWithVersioning(t *testing.T) {
+	url := stubS3(t, map[string][]byte{"b/new": []byte("source"), "b/old": []byte("source")})
+	store, eng := newLocal(t)
+	if err := store.CreateBucket("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBucketVersioning("b", "Enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutObjectMeta(metadata.ObjectMeta{Bucket: "b", Key: "old", VersionID: "v1", IsLatest: true, Size: 4}); err != nil {
+		t.Fatal(err)
+	}
+	m, src := NewManager(store, eng), newSource(url, "a", "s", "us-east-1", 5, true)
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "new", Size: 6}); err != nil {
+		t.Errorf("a new key: %v", err)
+	}
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "old", Size: 6}); err == nil || retryable(err) {
+		t.Errorf("an existing key: %v", err)
+	}
+	if cur, err := store.GetObjectMeta("b", "old"); err != nil || cur.VersionID != "v1" || eng.ObjectExists("b", "old") {
+		t.Errorf("the existing object was replaced: %+v %v", cur, err)
+	}
+}
+
+func TestMigrateRefusesContentUnderAFolderNameAndKeepsTheDefaultRetention(t *testing.T) {
+	url := stubS3(t, map[string][]byte{"b/reports/": []byte("content"), "b/doc": []byte("source")})
+	store, eng := newLocal(t)
+	if err := store.CreateBucket("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBucketDefaultRetention("b", "COMPLIANCE", 30); err != nil {
+		t.Fatal(err)
+	}
+	m, src := NewManager(store, eng), newSource(url, "a", "s", "us-east-1", 5, true)
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "reports/", Size: 7}); err == nil || retryable(err) {
+		t.Errorf("content under a folder name: %v", err)
+	}
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "doc", Size: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := store.GetObjectMeta("b", "doc"); err != nil || !metadata.Locked(d) {
+		t.Errorf("no retention on a migrated object: %+v %v", d, err)
+	}
+}

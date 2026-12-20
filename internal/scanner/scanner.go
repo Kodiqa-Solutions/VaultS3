@@ -3,11 +3,14 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +23,10 @@ type ScanJob struct {
 	Bucket string
 	Key    string
 	Size   int64
+	// VersionID and ETag name the object that was uploaded. Without an ETag the
+	// key's current object is scanned.
+	VersionID string
+	ETag      string
 }
 
 // ScanResult records the result of a scan.
@@ -42,6 +49,7 @@ type Scanner struct {
 	store  metadata.StoreAPI
 	engine storage.Engine
 	client *http.Client
+	reap   func(bucket, key, versionID string)
 
 	jobs    chan ScanJob
 	results []ScanResult
@@ -91,14 +99,14 @@ func (s *Scanner) Stop() {
 }
 
 // Scan enqueues an object for scanning.
-func (s *Scanner) Scan(bucket, key string, size int64) {
-	if s.maxScanSize > 0 && size > s.maxScanSize {
+func (s *Scanner) Scan(job ScanJob) {
+	if s.maxScanSize > 0 && job.Size > s.maxScanSize {
 		return // skip files larger than max scan size
 	}
 	select {
-	case s.jobs <- ScanJob{Bucket: bucket, Key: key, Size: size}:
+	case s.jobs <- job:
 	default:
-		slog.Warn("scanner queue full, dropping scan", "bucket", bucket, "key", key)
+		slog.Warn("scanner queue full, dropping scan", "bucket", job.Bucket, "key", job.Key)
 	}
 }
 
@@ -159,8 +167,17 @@ func (s *Scanner) processJob(job ScanJob) {
 		ScannedAt: time.Now().Unix(),
 	}
 
-	// Read the object
-	reader, size, err := s.engine.GetObject(job.Bucket, job.Key)
+	// Read the object: the version that was uploaded, whose data in a bucket with
+	// versioning is not at the plain path. That was read whatever was uploaded.
+	obj, err := s.record(job)
+	if errors.Is(err, metadata.ErrRecordNotFound) {
+		return // deleted or replaced since, and a replacement has its own scan
+	}
+	var reader storage.ReadSeekCloser
+	var size int64
+	if err == nil {
+		reader, size, err = s.open(obj)
+	}
 	if err != nil {
 		result.Status = "error"
 		result.Detail = fmt.Sprintf("failed to read object: %v", err)
@@ -211,7 +228,7 @@ func (s *Scanner) processJob(job ScanJob) {
 
 		if s.failClosed {
 			// Move to quarantine on failure
-			s.quarantine(job, "webhook unreachable (fail-closed)")
+			s.quarantine(obj, "webhook unreachable (fail-closed)")
 		}
 		return
 	}
@@ -228,46 +245,183 @@ func (s *Scanner) processJob(job ScanJob) {
 		// Infected
 		result.Status = "infected"
 		result.Detail = string(respBody)
-		s.quarantine(job, string(respBody))
+		s.quarantine(obj, string(respBody))
 	default:
 		result.Status = "error"
 		result.Detail = fmt.Sprintf("webhook returned %d: %s", resp.StatusCode, string(respBody))
 		if s.failClosed {
-			s.quarantine(job, result.Detail)
+			s.quarantine(obj, result.Detail)
 		}
 	}
 
 	s.addResult(result)
 }
 
-func (s *Scanner) quarantine(job ScanJob, reason string) {
-	// Ensure quarantine bucket exists
-	s.engine.CreateBucketDir(s.quarantineBucket)
-	s.store.CreateBucket(s.quarantineBucket)
+// An object is scanned once, so an infected one would stay if its record could
+// not be read at that moment. Variables for tests.
+var (
+	lockReadTries = 24
+	lockReadPause = 5 * time.Second
+)
 
-	// Read the object
-	reader, size, err := s.engine.GetObject(job.Bucket, job.Key)
+// record returns the record of the job's object, or ErrRecordNotFound when the
+// key no longer holds it.
+func (s *Scanner) record(job ScanJob) (*metadata.ObjectMeta, error) {
+	var m *metadata.ObjectMeta
+	var err error
+	for try := 1; ; try++ {
+		if job.VersionID == "" {
+			m, err = s.store.GetObjectMetaConsistent(job.Bucket, job.Key)
+		} else {
+			m, err = metadata.VersionConsistent(s.store, job.Bucket, job.Key, job.VersionID)
+		}
+		if err == nil || errors.Is(err, metadata.ErrRecordNotFound) || try >= lockReadTries {
+			break
+		}
+		time.Sleep(lockReadPause) // a cluster without a leader for a moment
+	}
 	if err != nil {
-		slog.Error("scanner quarantine: failed to read", "bucket", job.Bucket, "key", job.Key, "error", err)
+		return nil, err
+	}
+	if m == nil || m.DeleteMarker || (job.ETag != "" && (m.ETag != job.ETag || m.VersionID != job.VersionID)) {
+		return nil, metadata.ErrRecordNotFound
+	}
+	return m, nil
+}
+
+// open reads an object's stored data.
+func (s *Scanner) open(m *metadata.ObjectMeta) (storage.ReadSeekCloser, int64, error) {
+	if m.VersionID == "" {
+		return s.engine.GetObject(m.Bucket, m.Key)
+	}
+	r, size, err := s.engine.GetObjectVersion(m.Bucket, m.Key, m.VersionID)
+	if err != nil && m.VersionID == "null" { // written before versioning
+		return s.engine.GetObject(m.Bucket, m.Key)
+	}
+	return r, size, err
+}
+
+// SetReaper wires the cluster hook that drops a quarantined object's data on the
+// other nodes.
+func (s *Scanner) SetReaper(fn func(bucket, key, versionID string)) { s.reap = fn }
+
+// quarantine copies an object to the quarantine bucket and then removes it, if
+// it is still the same object and not locked.
+func (s *Scanner) quarantine(obj *metadata.ObjectMeta, reason string) {
+	log := slog.With("bucket", obj.Bucket, "key", obj.Key, "version", obj.VersionID, "reason", reason)
+	if err := s.engine.CreateBucketDir(s.quarantineBucket); err != nil {
+		log.Error("scanner quarantine: no quarantine bucket, original kept", "error", err)
+		return
+	}
+	_ = s.store.CreateBucket(s.quarantineBucket) // there already, but for the first time
+
+	reader, size, err := s.open(obj)
+	if err != nil {
+		log.Error("scanner quarantine: failed to read", "error", err)
 		return
 	}
 	defer reader.Close()
 
-	// Write to quarantine bucket with original bucket/key as the key
-	quarantineKey := fmt.Sprintf("%s/%s", job.Bucket, job.Key)
-	if _, _, err := s.engine.PutObject(s.quarantineBucket, quarantineKey, reader, size); err != nil {
-		slog.Error("scanner quarantine: failed to write", "key", quarantineKey, "error", err)
+	// The original bucket and key are the key there. It has a record like any
+	// other object, or the server would answer that it does not exist.
+	q := *obj
+	q.Bucket, q.Key = s.quarantineBucket, obj.Bucket+"/"+obj.Key
+	if strings.HasSuffix(q.Key, "/") {
+		q.Key = strings.TrimSuffix(q.Key, "/") + ".folder" // a key ending in / keeps no content
+	}
+	if obj.VersionID != "" {
+		q.Key += "." + obj.VersionID // each version, not the last one over the others
+	}
+	q.VersionID, q.IsLatest, q.VectorClock, q.Tier = "", false, nil, ""
+	q.LegalHold, q.RetentionMode, q.RetentionUntil = false, "", 0
+	store := func() error {
+		defer storage.LockObjectKeyShared(q.Bucket, q.Key)()
+		defer storage.LockCommit(q.Bucket, q.Key)()
+		n, _, err := s.engine.PutObject(q.Bucket, q.Key, reader, size)
+		if err != nil {
+			return err
+		}
+		if n != size {
+			return fmt.Errorf("stored %d of %d bytes", n, size)
+		}
+		return s.store.PutObjectMeta(q)
+	}
+	err = store()
+	if err != nil {
+		// "a" in quarantine is in the way of "a/x", and the other way round:
+		// anyone could keep an infected object in place like that.
+		log.Warn("scanner quarantine: storing it under another name", "error", err)
+		q.Key = fmt.Sprintf("%s.conflicts/%d-%s", obj.Bucket, time.Now().UnixNano(), strings.ReplaceAll(strings.Trim(obj.Key, "/"), "/", "_"))
+		if len(q.Key) > 200 {
+			q.Key = q.Key[:200]
+		}
+		if _, err = reader.Seek(0, io.SeekStart); err == nil {
+			err = store()
+		}
+	}
+	if err != nil {
+		log.Error("scanner quarantine: failed to write, original kept", "error", err)
 		return
 	}
 
-	// Delete from original bucket
-	if err := s.engine.DeleteObject(job.Bucket, job.Key); err != nil {
-		slog.Error("scanner quarantine: failed to delete original", "bucket", job.Bucket, "key", job.Key, "error", err)
+	// Only the object that was scanned and copied goes: a client may have
+	// replaced it with a clean one meanwhile. And object lock holds here too.
+	job := ScanJob{Bucket: obj.Bucket, Key: obj.Key, VersionID: obj.VersionID, ETag: obj.ETag}
+	if _, err := s.record(job); err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		log.Error("scanner quarantine: original kept, its record could not be read", "error", err)
 		return
 	}
-	s.store.DeleteObjectMeta(job.Bucket, job.Key)
+	unlock := storage.LockCommit(obj.Bucket, obj.Key)
+	defer unlock()
+	cur, err := s.currentRecord(job)
+	switch {
+	case errors.Is(err, metadata.ErrRecordNotFound) || err == nil && !metadata.SameObject(obj, cur):
+		log.Info("scanner quarantine: the object was replaced or deleted meanwhile")
+		return
+	case err != nil:
+		log.Error("scanner quarantine: original kept, its record could not be read", "error", err)
+		return
+	case metadata.Locked(cur):
+		log.Error("scanner quarantine: original kept, it is under object lock")
+		return
+	}
+	if err := s.remove(cur); err != nil {
+		log.Error("scanner quarantine: failed to delete original", "error", err)
+		return
+	}
+	log.Warn("scanner quarantined object")
+}
 
-	slog.Warn("scanner quarantined object", "bucket", job.Bucket, "key", job.Key, "reason", reason)
+// currentRecord is record without the patience, for a caller with a lock.
+func (s *Scanner) currentRecord(job ScanJob) (*metadata.ObjectMeta, error) {
+	if job.VersionID == "" {
+		return s.store.GetObjectMetaConsistent(job.Bucket, job.Key)
+	}
+	return metadata.VersionConsistent(s.store, job.Bucket, job.Key, job.VersionID)
+}
+
+// remove deletes exactly this object or version.
+func (s *Scanner) remove(m *metadata.ObjectMeta) error {
+	if m.VersionID == "" {
+		if err := s.engine.DeleteObject(m.Bucket, m.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := s.store.DeleteObjectMeta(m.Bucket, m.Key); err != nil {
+			return err
+		}
+	} else {
+		err := s.engine.DeleteObjectVersion(m.Bucket, m.Key, m.VersionID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := metadata.DeleteVersion(s.store, m.Bucket, m.Key, m.VersionID); err != nil {
+			return err
+		}
+	}
+	if s.reap != nil {
+		s.reap(m.Bucket, m.Key, m.VersionID)
+	}
+	return nil
 }
 
 func (s *Scanner) addResult(r ScanResult) {

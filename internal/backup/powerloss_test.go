@@ -20,7 +20,7 @@ func TestBackupSurvivesAPowerLoss(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := target.Write("b", "x/y/k", strings.NewReader("data"), 4); err != nil {
+		if err := target.Write("b", "x/y/k", strings.NewReader("data"), 4, 0); err != nil {
 			t.Fatal(err)
 		}
 		if lost := disk.Lost(base, filepath.Join(dir, "b", "x", "y", "k")); lost != "" {

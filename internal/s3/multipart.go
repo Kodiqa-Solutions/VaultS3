@@ -555,6 +555,7 @@ func (h *ObjectHandler) CompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		etag:             etag,
 		bypassGovernance: h.governanceBypass(r, bucket, key),
 		lockFrom:         uploadLockRequest(upload),
+		precondition:     h.putPrecondition(r, bucket, key),
 	})
 	if err != nil {
 		// The parts are assembled but the object is not recorded. Failing here
@@ -640,7 +641,7 @@ func (h *ObjectHandler) UploadPartCopy(w http.ResponseWriter, r *http.Request, b
 		writeS3Error(w, "InvalidArgument", "Invalid x-amz-copy-source", http.StatusBadRequest)
 		return
 	}
-	srcMeta, reader, srcSize, ok := h.openCopySource(w, r, src)
+	srcMeta, reader, srcSize, ok := h.openCopySource(w, r, src, true)
 	if !ok {
 		return
 	}

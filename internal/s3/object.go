@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
@@ -126,12 +127,17 @@ type ObjectHandler struct {
 	// flight, and without this a GET on the wrong holder 404s an object that was
 	// just written successfully (issue #42).
 	dataHolderFallback DataHolderFallbackFunc
-	onNotification     NotificationFunc
-	onReplication      ReplicationFunc
-	onScan             ScanFunc
-	onSearchUpdate     SearchUpdateFunc
-	onLambda           LambdaFunc
-	accessUpdater      *metadata.AccessUpdater
+	// beforeDelete, if set, sees the record of an unversioned object about to be
+	// deleted, for what replication needs to know of it.
+	beforeDelete func(metadata.ObjectMeta)
+	// fetchCopy, if set (cluster mode), opens a copy source's data on another node.
+	fetchCopy      FetchCopyFunc
+	onNotification NotificationFunc
+	onReplication  ReplicationFunc
+	onScan         ScanFunc
+	onSearchUpdate SearchUpdateFunc
+	onLambda       LambdaFunc
+	accessUpdater  *metadata.AccessUpdater
 }
 
 // writePutError turns a failed object write into a response. A bucket key that
@@ -358,6 +364,37 @@ func (h *ObjectHandler) serveFromDataHolder(w http.ResponseWriter, r *http.Reque
 	return false
 }
 
+// anyNodePatience bounds dataFromAnyNode: the client waits without a byte.
+var anyNodePatience = 30 * time.Second
+
+// dataFromAnyNode fetches the data of an object none of its holders has from any
+// other node. An object written while the cluster was forming, or just before a
+// node joined, can be on a node that is not one of its holders, and was "not
+// found" until the repair had copied it over. Such a node can as well have an
+// older object of the key, so the copy is taken only if it is proven to be this
+// one (see server.copyFetcher).
+func (h *ObjectHandler) dataFromAnyNode(r *http.Request, meta *metadata.ObjectMeta) (storage.ReadSeekCloser, int64, error) {
+	if h.dataHolderFallback == nil || h.fetchCopy == nil || r.Header.Get("X-VaultS3-Data-Fallback") != "" {
+		return nil, 0, errors.New("no other node to ask")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), anyNodePatience)
+	defer cancel()
+	reader, size, err := h.fetchCopy(ctx, *meta, 0, -1)
+	if err == nil {
+		slog.Info("object data read from a node that is not one of its holders", "bucket", meta.Bucket, "key", meta.Key)
+	}
+	return reader, size, err
+}
+
+// dataOnItsWay reports a cluster read of an object whose data no node had, though
+// it was written a moment ago: its copies are still being made. "Not found" for
+// an object that exists reads as deleted. A node asked by another one answers
+// not found as before, and the other one goes on to the next.
+func (h *ObjectHandler) dataOnItsWay(r *http.Request, meta *metadata.ObjectMeta) bool {
+	return h.dataHolderFallback != nil && meta != nil && r.Header.Get("X-VaultS3-Data-Fallback") == "" &&
+		time.Since(time.Unix(meta.LastModified, 0)) < staleVerifyWindow
+}
+
 // reapElsewhere removes this object's data file from every OTHER node after the
 // local engine deleted its own copy. In a cluster the node serving a delete holds
 // the data only when it happens to be the key's hash owner: a bucket-level request
@@ -534,16 +571,15 @@ func (h *ObjectHandler) PutObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	// Conditional PUT: check If-Match / If-None-Match. When a conditional header
-	// is present, hold the per-key lock across the check and the subsequent write
-	// so the compare-and-swap is atomic — two concurrent `If-None-Match: *` PUTs
-	// to the same key must not both succeed.
-	if r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "" {
-		unlock := lockObjectKey(bucket, key)
-		defer unlock()
-	}
-	if checkPutPreconditions(w, r, h.store, bucket, key) {
-		return
+	// Conditional PUT: If-Match / If-None-Match. Asked now, to spare the upload,
+	// and by writeObject again under the key's commit lock, so that two
+	// concurrent `If-None-Match: *` PUTs of one key cannot both succeed.
+	precondition := h.putPrecondition(r, bucket, key)
+	if precondition != nil {
+		if err := precondition(); err != nil {
+			answerWriteError(w, err, bucket, key)
+			return
+		}
 	}
 
 	ct := detectContentType(r, key)
@@ -594,6 +630,7 @@ func (h *ObjectHandler) PutObject(w http.ResponseWriter, r *http.Request, bucket
 		digests:          digests,
 		bypassGovernance: h.governanceBypass(r, bucket, key),
 		lockFrom:         r,
+		precondition:     precondition,
 	})
 	if err != nil {
 		answerWriteError(w, err, bucket, key)
@@ -627,7 +664,7 @@ func (h *ObjectHandler) notifyCreated(event string, meta metadata.ObjectMeta) {
 		h.onLambda(event, meta.Bucket, meta.Key, meta.Size, meta.ETag, meta.VersionID)
 	}
 	if h.onScan != nil {
-		h.onScan(meta.Bucket, meta.Key, meta.Size)
+		h.onScan(meta.Bucket, meta.Key, meta.Size, meta.VersionID, meta.ETag)
 	}
 	if h.onSearchUpdate != nil {
 		h.onSearchUpdate("put", meta.Bucket, meta.Key)
@@ -678,14 +715,27 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 		if unlockRead != nil {
 			unlockRead()
 		}
+		if err == nil && size == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
+			_ = reader.Close()
+			slog.Error(errMarkerDataLost.Error(), "bucket", bucket, "key", key, "version", versionID)
+			writeS3Error(w, "InternalError", "The content of this folder name was stored by an older version and cannot be read", http.StatusInternalServerError)
+			return
+		}
 		if err != nil {
 			// The version's metadata is here but its bytes may live on another
 			// holder that has not been copied to yet (issue #42).
 			if h.serveFromDataHolder(w, r, bucket, key) {
 				return
 			}
-			writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
-			return
+			if reader, size, err = h.dataFromAnyNode(r, meta); err != nil {
+				if h.dataOnItsWay(r, meta) || errors.Is(err, context.DeadlineExceeded) {
+					writeS3Error(w, "SlowDown", "Object data is being replicated, please retry", http.StatusServiceUnavailable)
+					return
+				}
+				writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
+				return
+			}
+			versionKnown = false
 		}
 		// A copy recorded as another object is behind (metadata.CopyIndex).
 		// The null version is replaced in place in a bucket with versioning
@@ -754,6 +804,13 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 		if unlockRead != nil {
 			unlockRead()
 		}
+		if err == nil && size == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
+			// Not an empty answer under the ETag of something else.
+			_ = reader.Close()
+			slog.Error(errMarkerDataLost.Error(), "bucket", bucket, "key", key)
+			writeS3Error(w, "InternalError", "The content of this folder name was stored by an older version and cannot be read", http.StatusInternalServerError)
+			return
+		}
 		if err == nil {
 			// Plaintext size and reader from here on, which is what the stale-copy
 			// checks below compare against the metadata.
@@ -810,15 +867,26 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 			if h.serveFromDataHolder(w, r, bucket, key) {
 				return
 			}
-			// No peer could serve it either, so this is a genuine desync: the object
-			// appears in listings but cannot be downloaded over S3 (issue #40). Log it
-			// loudly so operators can find and reconcile it with
-			// `vaults3-cli object verify [--repair]`.
-			slog.Warn("object metadata/data desync: metadata present but data is unreadable, object lists but cannot be served over S3",
-				"bucket", bucket, "key", key, "error", err)
-			traceRead404(r, "GET", bucket, key, "data_missing")
-			writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
-			return
+			localErr := err
+			if reader, size, err = h.dataFromAnyNode(r, meta); err == nil {
+				var ok bool
+				if reader, size, ok = h.openSSEC(w, r, meta, reader, size); !ok {
+					return
+				}
+			} else if h.dataOnItsWay(r, meta) || errors.Is(err, context.DeadlineExceeded) {
+				writeS3Error(w, "SlowDown", "Object data is being replicated, please retry", http.StatusServiceUnavailable)
+				return
+			} else {
+				// No peer could serve it either, so this is a genuine desync: the object
+				// appears in listings but cannot be downloaded over S3 (issue #40). Log it
+				// loudly so operators can find and reconcile it with
+				// `vaults3-cli object verify [--repair]`.
+				slog.Warn("object metadata/data desync: metadata present but data is unreadable, object lists but cannot be served over S3",
+					"bucket", bucket, "key", key, "error", localErr)
+				traceRead404(r, "GET", bucket, key, "data_missing")
+				writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
+				return
+			}
 		}
 	}
 	defer reader.Close()
@@ -1088,6 +1156,7 @@ func (e *deleteNotRecorded) Unwrap() error { return e.err }
 // the object", which on a versioned bucket means writing a delete marker and
 // keeping the data.
 func (h *ObjectHandler) deleteOneObject(bucket, key, versionID, versioning string, bypassGovernance bool) (objectDeletion, error) {
+	defer storage.LockCommit(bucket, key)()
 	if versionID != "" {
 		return h.deleteObjectVersion(bucket, key, versionID, bypassGovernance)
 	}
@@ -1144,7 +1213,12 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 	// Deleting the null version of such an object is simply deleting the object,
 	// which is what S3 does.
 	if versionID == nullVersionID {
-		if meta, err := h.store.GetObjectMeta(bucket, key); err == nil && meta != nil && meta.VersionID == "" {
+		meta, err := h.store.GetObjectMetaConsistent(bucket, key)
+		if err != nil && !isMetaNotFound(err) {
+			// It may be that object, with its lock in the record not read.
+			return objectDeletion{}, &deleteRefused{err: &reqError{"ServiceUnavailable", "The object lock state could not be read, please retry", http.StatusServiceUnavailable}}
+		}
+		if err == nil && meta != nil && meta.VersionID == "" {
 			return h.deleteCurrentObject(bucket, key, bypassGovernance)
 		}
 	}
@@ -1166,7 +1240,7 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 		}
 	}
 	h.engine.DeleteObjectVersion(bucket, key, versionID)
-	if err := h.store.DeleteObjectVersion(bucket, key, versionID); err != nil {
+	if err := metadata.DeleteVersion(h.store, bucket, key, versionID); err != nil {
 		return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectVersion", err: err}
 	}
 
@@ -1181,8 +1255,8 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 // No object-lock check: nothing is destroyed, which is also why S3 allows it on
 // a locked object.
 func (h *ObjectHandler) writeDeleteMarker(bucket, key, markerVersionID string) (objectDeletion, error) {
-	old, err := h.store.GetObjectMeta(bucket, key)
-	if errors.Is(err, metadata.ErrShardUnavailable) {
+	old, err := h.store.GetObjectMetaConsistent(bucket, key)
+	if err != nil && !isMetaNotFound(err) {
 		return objectDeletion{}, &deleteNotRecorded{op: "read previous version", err: err} // there may be one to keep
 	}
 	if err == nil && old != nil {
@@ -1198,15 +1272,20 @@ func (h *ObjectHandler) writeDeleteMarker(bucket, key, markerVersionID string) (
 		// it as one before hiding it. Its bytes stay at the ordinary object path
 		// rather than under .vs/, which readObjectData and deleteObjectVersion
 		// both account for.
+		adopted := false
 		if old.VersionID == "" {
 			if old.DeleteMarker {
 				// A marker with no version id is not an object to preserve.
 				old = nil
 			} else {
 				old.VersionID = nullVersionID
+				adopted = true
 			}
 		}
-		if old != nil {
+		// Any other version is marked by PutObjectVersion below, in its own
+		// transaction. Writing its record back as read here undid a retention or
+		// legal hold set on it since.
+		if old != nil && adopted {
 			old.IsLatest = false
 			if err := h.store.PutObjectVersion(*old); err != nil {
 				return objectDeletion{}, &deleteNotRecorded{op: "demote previous version", err: err}
@@ -1236,6 +1315,11 @@ func (h *ObjectHandler) deleteCurrentObject(bucket, key string, bypassGovernance
 	// object under a COMPLIANCE lock could be deleted outright.
 	if err := h.checkObjectLock(bucket, key, "", bypassGovernance); err != nil {
 		return objectDeletion{}, &deleteRefused{err: err}
+	}
+	if h.beforeDelete != nil {
+		if cur, err := h.store.GetObjectMeta(bucket, key); err == nil && cur != nil {
+			h.beforeDelete(*cur)
+		}
 	}
 	if err := h.engine.DeleteObject(bucket, key); err != nil {
 		return objectDeletion{}, err
@@ -1316,7 +1400,7 @@ func (h *ObjectHandler) lockHeadersProblem(r *http.Request, bucket, key string, 
 // works the same regardless of a bucket's versioning state; previously only the
 // versioned path applied these, so inline locks were silently dropped on
 // non-versioned buckets.
-func (h *ObjectHandler) applyObjectLock(r *http.Request, meta *metadata.ObjectMeta, bucket string, now time.Time) {
+func (h *ObjectHandler) applyObjectLock(r *http.Request, meta *metadata.ObjectMeta) error {
 	if r == nil {
 		r = &http.Request{Header: http.Header{}}
 	}
@@ -1328,17 +1412,13 @@ func (h *ObjectHandler) applyObjectLock(r *http.Request, meta *metadata.ObjectMe
 			}
 		}
 	}
-	if meta.RetentionMode == "" {
-		if bucketInfo, err := h.store.GetBucket(bucket); err == nil {
-			if bucketInfo.DefaultRetentionMode != "" && bucketInfo.DefaultRetentionDays > 0 {
-				meta.RetentionMode = bucketInfo.DefaultRetentionMode
-				meta.RetentionUntil = now.Unix() + int64(bucketInfo.DefaultRetentionDays*86400)
-			}
-		}
+	if err := metadata.ApplyDefaultRetention(h.store, meta); err != nil {
+		return err
 	}
 	if lh := r.Header.Get("X-Amz-Object-Lock-Legal-Hold"); strings.EqualFold(lh, "ON") {
 		meta.LegalHold = true
 	}
+	return nil
 }
 
 // checkObjectLock checks if an object version is locked (legal hold or retention).
@@ -1358,17 +1438,28 @@ type freshReader interface {
 // cluster has committed. On a follower the local copy can lag by a moment, and
 // a lock decision made on it allowed, for example, a COMPLIANCE retention set
 // a moment earlier through another request to be downgraded.
-func (h *ObjectHandler) catchUp() {
+//
+// With sharded metadata it has nothing to do: the records are with the leader of
+// the bucket's shard, which getVersionMeta asks.
+func (h *ObjectHandler) catchUp() error {
+	if _, ok := h.store.(shardLeaderReader); ok {
+		return nil
+	}
 	if f, ok := h.store.(freshReader); ok {
 		if err := f.ReadBarrier(); err != nil {
 			slog.Warn("s3: could not catch up with the cluster before a lock decision", "error", err)
+			return err
 		}
 	}
+	return nil
 }
 
 func (h *ObjectHandler) checkObjectLock(bucket, key, versionID string, bypassGovernance ...bool) error {
-	if info, err := h.store.GetBucket(bucket); err == nil && info != nil && info.ObjectLockEnabled {
-		h.catchUp()
+	// On every bucket: a legal hold or retention can be set on an object of any.
+	// Catching up only for buckets with object lock let a node that was behind
+	// destroy an object held a moment before through another one.
+	if h.catchUp() != nil {
+		return &reqError{"ServiceUnavailable", "The object lock state could not be read, please retry", http.StatusServiceUnavailable}
 	}
 	var meta *metadata.ObjectMeta
 	var err error
@@ -1376,9 +1467,9 @@ func (h *ObjectHandler) checkObjectLock(bucket, key, versionID string, bypassGov
 		// No version specified: check the current object (non-versioned buckets, or
 		// the latest pointer). GetObjectVersion(...,"") does not resolve to the
 		// current object, so read it directly.
-		meta, err = h.store.GetObjectMeta(bucket, key)
+		meta, err = h.getVersionMeta(bucket, key, "")
 	} else {
-		meta, err = h.store.GetObjectVersion(bucket, key, versionID)
+		meta, err = h.getVersionMeta(bucket, key, versionID)
 	}
 	if err != nil {
 		if isMetaNotFound(err) {
@@ -1550,7 +1641,7 @@ func (h *ObjectHandler) CopyObject(w http.ResponseWriter, r *http.Request, bucke
 		return
 	}
 
-	srcMeta, reader, size, ok := h.openCopySource(w, r, src)
+	srcMeta, reader, size, ok := h.openCopySource(w, r, src, false)
 	if !ok {
 		return
 	}
@@ -1624,6 +1715,7 @@ func (h *ObjectHandler) CopyObject(w http.ResponseWriter, r *http.Request, bucke
 		ssec:             destKey,
 		bypassGovernance: h.governanceBypass(r, bucket, key),
 		lockFrom:         r,
+		precondition:     h.putPrecondition(r, bucket, key),
 	})
 	if err != nil {
 		answerWriteError(w, err, bucket, key)
@@ -1816,11 +1908,14 @@ func batchDeleteError(obj deleteObject, err error) deleteError {
 func (h *ObjectHandler) taggingTarget(w http.ResponseWriter, r *http.Request, bucket, key string) (*metadata.ObjectMeta, bool) {
 	versionID := r.URL.Query().Get("versionId")
 	if versionID != "" {
-		meta, err := h.store.GetObjectVersion(bucket, key, versionID)
-		if err != nil && versionID == nullVersionID {
+		meta, err := h.getVersionMeta(bucket, key, versionID)
+		if isMetaNotFound(err) && versionID == nullVersionID {
 			// An object written before versioning was turned on is the null
 			// version, recorded only in the latest pointer.
-			if cur, cerr := h.store.GetObjectMeta(bucket, key); cerr == nil && cur != nil && cur.VersionID == "" {
+			cur, cerr := h.getVersionMeta(bucket, key, "")
+			if cerr != nil && !isMetaNotFound(cerr) {
+				err = cerr
+			} else if cerr == nil && cur != nil && cur.VersionID == "" {
 				meta, err = cur, nil
 			}
 		}
@@ -1848,26 +1943,25 @@ func (h *ObjectHandler) taggingTarget(w http.ResponseWriter, r *http.Request, bu
 	return meta, true
 }
 
-// saveTagging records a version's changed tags. A versioned record is updated
-// in the version index, which also moves the latest pointer when it is the
-// current version.
-func (h *ObjectHandler) saveTagging(meta *metadata.ObjectMeta) error {
+// saveRecord writes back the record of an object or version whose tags or lock
+// were changed. A versioned record is updated in the version index, which also
+// writes the latest pointer when the record says it is the current version.
+// Whether it is comes from the pointer, not from the record: that can be out of
+// date, and then made an older version current.
+func (h *ObjectHandler) saveRecord(meta *metadata.ObjectMeta) error {
 	if meta.VersionID == "" {
 		return h.store.PutObjectMeta(*meta)
 	}
-	if !meta.IsLatest {
-		// The latest pointer carries its own copy of the record, so a request
-		// that named the current version by id still has to move it.
-		if cur, err := h.store.GetObjectMeta(meta.Bucket, meta.Key); err == nil && cur != nil && cur.VersionID == meta.VersionID {
-			meta.IsLatest = true
-		}
+	cur, err := h.getVersionMeta(meta.Bucket, meta.Key, "")
+	if err != nil && !isMetaNotFound(err) {
+		return err
 	}
+	meta.IsLatest = err == nil && cur != nil && cur.VersionID == meta.VersionID
 	return h.store.UpdateObjectVersionMeta(*meta)
 }
 
 // PutObjectTagging handles PUT /{bucket}/{key}?tagging.
 func (h *ObjectHandler) PutObjectTagging(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	h.catchUp()
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
@@ -1884,6 +1978,10 @@ func (h *ObjectHandler) PutObjectTagging(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	defer storage.LockCommit(bucket, key)()
+	if !h.caughtUp(w) {
+		return
+	}
 	meta, ok := h.taggingTarget(w, r, bucket, key)
 	if !ok {
 		return
@@ -1894,7 +1992,7 @@ func (h *ObjectHandler) PutObjectTagging(w http.ResponseWriter, r *http.Request,
 		meta.Tags[tag.Key] = tag.Value
 	}
 
-	if err := h.saveTagging(meta); err != nil {
+	if err := h.saveRecord(meta); err != nil {
 		metaWriteFailed(w, err, "PutObjectTagging", bucket, key)
 		return
 	}
@@ -1933,19 +2031,22 @@ func (h *ObjectHandler) GetObjectTagging(w http.ResponseWriter, r *http.Request,
 
 // DeleteObjectTagging handles DELETE /{bucket}/{key}?tagging.
 func (h *ObjectHandler) DeleteObjectTagging(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	h.catchUp()
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
 	}
 
+	defer storage.LockCommit(bucket, key)()
+	if !h.caughtUp(w) {
+		return
+	}
 	meta, ok := h.taggingTarget(w, r, bucket, key)
 	if !ok {
 		return
 	}
 
 	meta.Tags = nil
-	if err := h.saveTagging(meta); err != nil {
+	if err := h.saveRecord(meta); err != nil {
 		metaWriteFailed(w, err, "DeleteObjectTagging", bucket, key)
 		return
 	}
@@ -2092,6 +2193,7 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
 	}
+	metadata.MarkCurrent(h.store, versions)
 	versions = append(versions, nullVersions...)
 	truncated = truncated || nullTruncated
 	sortVersionsForListing(versions)

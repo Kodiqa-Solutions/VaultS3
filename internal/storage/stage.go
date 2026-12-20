@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -107,4 +108,52 @@ func (s *StagedCopy) Close() {
 // them; their keys went with it.
 func ClearStaging(dataDir string) {
 	_ = os.RemoveAll(filepath.Join(dataDir, StagingDirName))
+}
+
+// Open returns the staged bytes as an object's data. Closing it removes them.
+func (s *StagedCopy) Open() (ReadSeekCloser, error) {
+	r, err := s.Reader()
+	if err != nil {
+		return nil, err
+	}
+	return &stagedReader{s: s, r: r}, nil
+}
+
+type stagedReader struct {
+	s   *StagedCopy
+	r   io.Reader
+	pos int64
+}
+
+func (r *stagedReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.pos += int64(n)
+	return n, err
+}
+
+// Seek goes forward by reading: the bytes are a stream of keystream and file.
+func (r *stagedReader) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekCurrent:
+		offset += r.pos
+	case io.SeekEnd:
+		offset += r.s.Size
+	}
+	if offset < 0 || offset > r.s.Size {
+		return r.pos, errors.New("seek outside the staged data")
+	}
+	if offset < r.pos {
+		again, err := r.s.Reader()
+		if err != nil {
+			return r.pos, err
+		}
+		r.r, r.pos = again, 0
+	}
+	_, err := io.CopyN(io.Discard, r, offset-r.pos)
+	return r.pos, err
+}
+
+func (r *stagedReader) Close() error {
+	r.s.Close()
+	return nil
 }

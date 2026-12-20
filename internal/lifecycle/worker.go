@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -188,6 +189,7 @@ func (w *Worker) scan() {
 			})
 
 			for key, versions := range keyVersions {
+				metadata.MarkCurrent(w.store, versions)
 				// Newest first, the version marked latest at the top. Sorted
 				// by LastModified alone, in whole seconds, two versions
 				// written in the same second came out in any order, and the
@@ -240,11 +242,7 @@ func (w *Worker) scan() {
 
 				// Expired delete marker cleanup: remove delete markers with no noncurrent versions
 				if hasDeleteMarkerCleanup && len(versions) == 1 && versions[0].DeleteMarker {
-					if err := w.store.DeleteObjectVersion(bucketName, key, versions[0].VersionID); err != nil {
-						slog.Error("lifecycle error removing expired delete marker", "bucket", bucketName, "key", key, "error", err)
-						continue
-					}
-					if err := w.store.DeleteObjectMeta(bucketName, key); err != nil {
+					if err := w.removeLoneMarker(versions[0]); err != nil {
 						slog.Error("lifecycle error removing expired delete marker", "bucket", bucketName, "key", key, "error", err)
 						continue
 					}
@@ -325,9 +323,12 @@ func sameObject(snap, cur *metadata.ObjectMeta) bool {
 // as S3 does: Enabled keeps the object as the "null" version, Suspended replaces
 // the null version with a null marker and its data goes.
 func (w *Worker) expireCurrent(snap metadata.ObjectMeta, versioning string, now int64) bool {
-	cur, err := w.store.GetObjectMeta(snap.Bucket, snap.Key)
+	defer storage.LockCommit(snap.Bucket, snap.Key)()
+	// Up to date with the cluster: this node may have been down when the object
+	// was locked.
+	cur, err := w.store.GetObjectMetaConsistent(snap.Bucket, snap.Key)
 	if err != nil || cur == nil {
-		return false // already gone
+		return false // already gone, or looked at again on the next run
 	}
 	if !sameObject(&snap, cur) {
 		return false // overwritten since the scan, so not this object any more
@@ -357,14 +358,13 @@ func (w *Worker) expireCurrent(snap metadata.ObjectMeta, versioning string, now 
 				slog.Error("lifecycle error deleting object", "bucket", cur.Bucket, "key", cur.Key, "error", err)
 				return false
 			}
-		} else {
-			// The object stays as a noncurrent version. One written before
-			// versioning was turned on has no version id: S3 calls it "null",
-			// and its bytes stay at the ordinary object path.
+		} else if cur.VersionID == "" {
+			// The object stays as a noncurrent version: PutObjectVersion marks
+			// it so below. One written before versioning was turned on has no
+			// version id: S3 calls it "null", and its bytes stay at the
+			// ordinary object path.
 			d := *cur
-			if d.VersionID == "" {
-				d.VersionID = "null"
-			}
+			d.VersionID = "null"
 			d.IsLatest = false
 			demote = &d
 		}
@@ -408,12 +408,28 @@ func (w *Worker) expireCurrent(snap metadata.ObjectMeta, versioning string, now 
 	return true
 }
 
+// removeLoneMarker removes a delete marker that is all that is left of a key,
+// unless the key has been written again since the scan.
+func (w *Worker) removeLoneMarker(dm metadata.ObjectMeta) error {
+	defer storage.LockCommit(dm.Bucket, dm.Key)()
+	cur, err := w.store.GetObjectMetaConsistent(dm.Bucket, dm.Key)
+	if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+		return err
+	}
+	if err == nil && cur != nil && cur.VersionID != dm.VersionID {
+		return errors.New("the key was written again")
+	}
+	// The pointer goes with the last version.
+	return w.store.DeleteObjectVersion(dm.Bucket, dm.Key, dm.VersionID)
+}
+
 // expireVersion permanently removes one noncurrent version, unless object lock
 // protects it or it has changed since the scan. Engine and store failures are
 // logged and the version is not counted, so a failed delete is never reported
 // as done.
 func (w *Worker) expireVersion(v metadata.ObjectMeta, now int64) bool {
-	cur, err := w.store.GetObjectVersion(v.Bucket, v.Key, v.VersionID)
+	defer storage.LockCommit(v.Bucket, v.Key)()
+	cur, err := metadata.VersionConsistent(w.store, v.Bucket, v.Key, v.VersionID)
 	if err != nil || cur == nil {
 		return false
 	}
@@ -423,7 +439,10 @@ func (w *Worker) expireVersion(v metadata.ObjectMeta, now int64) bool {
 	// The latest pointer is the authority on which version is current. A PUT
 	// since the scan can have made this one current again (a "null" rewrite),
 	// and the current version is never expired as noncurrent.
-	latest, lerr := w.store.GetObjectMeta(v.Bucket, v.Key)
+	latest, lerr := w.store.GetObjectMetaConsistent(v.Bucket, v.Key)
+	if lerr != nil && !errors.Is(lerr, metadata.ErrRecordNotFound) {
+		return false
+	}
 	if lerr == nil && latest != nil && latest.VersionID == v.VersionID {
 		return false
 	}

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -250,7 +252,26 @@ func (n *Node) ReadBarrier(timeout time.Duration) error {
 // object as missing. raft.Barrier commits an entry in this term and returns
 // once everything before it is applied.
 func (n *Node) leaderCaughtUp(timeout time.Duration) error {
-	return n.catchUp.caughtUp(n.raft, timeout)
+	return n.catchUp.caughtUp(n.raft, timeout, n.nameARealIndex)
+}
+
+// nameARealIndex makes sure this leader's applied index covers the state it
+// holds. The FSM counts the entries it applies and knows nothing of a restored
+// snapshot, so a leader restarted from one told the followers to wait for index
+// 0: one that was behind then read its old records as current, and could delete
+// an object under a legal hold set since. The snapshot's own index cannot be
+// named instead: it may be that of a barrier, which no FSM counts, and every
+// follower would wait for it in vain. So one command that changes nothing (the
+// tags of a bucket without a name) is written, and its index is named.
+func (n *Node) nameARealIndex() error {
+	if n.fsm.AppliedIndex() >= n.snapshotIndex() {
+		return nil
+	}
+	cmd, err := marshalCommand(CmdDeleteBucketTags, struct{ Bucket string }{})
+	if err != nil {
+		return err
+	}
+	return n.raft.Apply(cmd, raftTimeout).Error()
 }
 
 // readIndexCall is one question to the leader for its applied index, which
@@ -369,6 +390,12 @@ func (n *Node) ReadIndexHandler() http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		// How far this node itself is (WaitForClusterApply), leader or not.
+		if r.URL.Query().Get("applied") != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]uint64{"index": n.fsm.AppliedIndex()})
+			return
+		}
 		// A node that has lost the leadership answers from a log that may
 		// be behind the new leader's: a reader would then serve a stale
 		// object. The caller retries against the current leader.
@@ -385,6 +412,19 @@ func (n *Node) ReadIndexHandler() http.HandlerFunc {
 	}
 }
 
+// snapshotIndex is the index of the last snapshot this node took or restored.
+// Its store holds at least that state: raft sets the index only once a restore
+// is complete. The FSM itself counts the entries it applies and knows nothing of
+// a restored snapshot, so a node restarted from one, with no entry after it,
+// answered every consistent read with 503 until somebody wrote something.
+func (n *Node) snapshotIndex() uint64 {
+	if n.raft == nil {
+		return 0
+	}
+	i, _ := strconv.ParseUint(n.raft.Stats()["last_snapshot_index"], 10, 64)
+	return i
+}
+
 // WaitForApply blocks until this node's FSM has applied up to index (or timeout).
 // Used after forwarding a write to the leader so the local node — which the same
 // client's follow-up read will hit — reflects the write (issue #37).
@@ -393,7 +433,7 @@ func (n *Node) WaitForApply(index uint64, timeout time.Duration) error {
 		return nil
 	}
 	deadline := time.Now().Add(timeout)
-	for n.fsm.AppliedIndex() < index {
+	for n.fsm.AppliedIndex() < index && n.snapshotIndex() < index {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("cluster: local apply lagged index %d (at %d) after %s", index, n.fsm.AppliedIndex(), timeout)
 		}
@@ -456,7 +496,7 @@ func (n *Node) peerReachedIndex(addr string, target uint64, deadline time.Time) 
 
 // peerAppliedIndex reads one peer's FSM applied index over the cluster channel.
 func (n *Node) peerAppliedIndex(addr string) (uint64, error) {
-	req, err := http.NewRequest(http.MethodGet, interNodeURL(addr, "/cluster/readindex"), nil)
+	req, err := http.NewRequest(http.MethodGet, interNodeURL(addr, "/cluster/readindex?applied=1"), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -558,6 +598,9 @@ func (n *Node) NodeID() string {
 
 // Servers returns the current cluster member list.
 func (n *Node) Servers() ([]raft.Server, error) {
+	if n.raft == nil {
+		return nil, errors.New("cluster: raft is not running")
+	}
 	future := n.raft.GetConfiguration()
 	if err := future.Error(); err != nil {
 		return nil, err

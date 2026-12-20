@@ -155,3 +155,50 @@ func TestSnapshotListAndDelete(t *testing.T) {
 		t.Fatalf("after delete have %d, want 1", len(list))
 	}
 }
+
+// heldStore has a lock set on every object since the restore listed them.
+type heldStore struct{ metadata.StoreAPI }
+
+func (s heldStore) ListLatestObjects(b, p, a string, n int) ([]metadata.ObjectMeta, bool, error) {
+	list, more, err := s.StoreAPI.ListLatestObjects(b, p, a, n)
+	for i := range list {
+		list[i].LegalHold = false
+	}
+	return list, more, err
+}
+
+func TestRestoreKeepsLocks(t *testing.T) {
+	store := newStore(t)
+	versionedBucket(t, store, "b")
+	putVer(t, store, "b", "k", "0000000000000001aa", "e1")
+	m := NewManager(heldStore{store})
+	snap, err := m.Create("b", "before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putVer(t, store, "b", "k", "0000000000000002aa", "e2")
+	putVer(t, store, "b", "added", "0000000000000003aa", "e3")
+	for _, k := range [][2]string{{"k", "0000000000000002aa"}, {"added", "0000000000000003aa"}} {
+		v, err := store.GetObjectVersion("b", k[0], k[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.LegalHold = true
+		if err := store.UpdateObjectVersionMeta(*v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Restore("b", snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := store.GetObjectVersion("b", "k", "0000000000000002aa")
+	if err != nil || !v2.LegalHold {
+		t.Fatalf("the version rolled back from: %+v %v", v2, err)
+	}
+	if cur, err := store.GetObjectMeta("b", "k"); err != nil || cur.VersionID != "0000000000000001aa" {
+		t.Errorf("current after the restore: %+v %v", cur, err)
+	}
+	if v, err := store.GetObjectVersion("b", "added", "0000000000000003aa"); err != nil || !v.LegalHold {
+		t.Errorf("the restore took the hold off an object it hid: %+v %v", v, err)
+	}
+}

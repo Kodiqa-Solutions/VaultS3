@@ -198,6 +198,9 @@ func (f *FailoverProxy) ForwardToDataHolder(w http.ResponseWriter, r *http.Reque
 		return false, false // already a fallback hop: never bounce it around the ring
 	}
 	selfID := f.node.NodeID()
+	// Marked on a copy: the caller still has to tell a client's request from one
+	// another node sent.
+	r = r.Clone(r.Context())
 	r.Header.Set(dataFallbackHeader, selfID)
 
 	peers := make([]string, 0, f.dataReplicas(bucket))
@@ -207,11 +210,11 @@ func (f *FailoverProxy) ForwardToDataHolder(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	for i, id := range peers {
-		// A peer whose own copy has not landed yet answers 404 too. Hold that
-		// response back while another holder is left to ask, and only let it reach
-		// the client if nobody has the data.
-		pw := &peekWriter{ResponseWriter: w, discardNotFound: i < len(peers)-1}
+	for _, id := range peers {
+		// A peer whose own copy has not landed yet answers 404 too. It is held
+		// back, also from the last one: whether the object is missing or only on
+		// its way is for the node that has its record to say.
+		pw := &peekWriter{ResponseWriter: w, discardNotFound: true}
 		if !f.forwardOnce(pw, r, id) {
 			unreachable = true
 			continue
@@ -221,6 +224,15 @@ func (f *FailoverProxy) ForwardToDataHolder(w http.ResponseWriter, r *http.Reque
 				"bucket", bucket, "key", key, "peer", id)
 			return true, false
 		}
+		// It did not say the data is missing, only that it cannot serve it now.
+		if pw.discardedStatus == http.StatusServiceUnavailable {
+			unreachable = true
+		}
+	}
+	// A node that has just joined does not know all the others yet, and has not
+	// asked them.
+	if servers, err := f.node.Servers(); err == nil && f.ring.NodeCount() < len(servers) {
+		unreachable = true
 	}
 	return false, unreachable
 }
@@ -235,6 +247,7 @@ type peekWriter struct {
 	hdr             http.Header
 	committed       bool
 	discarded       bool
+	discardedStatus int
 }
 
 func (p *peekWriter) Header() http.Header {
@@ -259,6 +272,7 @@ func (p *peekWriter) WriteHeader(code int) {
 	// another holder may have the current bytes: try it too.
 	if (code == http.StatusNotFound || code == http.StatusServiceUnavailable) && p.discardNotFound {
 		p.discarded = true
+		p.discardedStatus = code
 		return
 	}
 	p.committed = true

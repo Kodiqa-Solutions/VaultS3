@@ -170,3 +170,29 @@ func TestMkdirAllFailsForItsOwnDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A directory that a delete removed before EnsureDir looked is an error, so that
+// the caller makes it again, and is not recorded as safe.
+func TestEnsureDirOfARemovedDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "a", "b")
+	mkdir(t, dir)
+	if err := RemoveDir(root, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDir(root, dir); !os.IsNotExist(err) {
+		t.Fatalf("a directory that is gone: %v", err)
+	}
+	mkdir(t, dir)
+	got := hook(t, nil)
+	if err := EnsureDir(root, dir); err != nil || len(*got) != 2 {
+		t.Fatalf("made again: err=%v, synced %v, want both parents", err, *got)
+	}
+}
+
+// An empty path, a setting left out, is not the working directory.
+func TestMkdirAllRefusesAnEmptyPath(t *testing.T) {
+	if err := MkdirAll("", 0o755); err == nil {
+		t.Fatal("an empty path was accepted")
+	}
+}

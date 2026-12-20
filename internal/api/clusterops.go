@@ -371,6 +371,17 @@ func (h *APIHandler) tryReap(r reapRequest) (res reapResult) {
 	return reapDone
 }
 
+// versionConsistent reads a version's record after GetObjectMetaConsistent has
+// caught up with the leader, or from the shard's leader with sharded metadata.
+func (h *APIHandler) versionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error) {
+	if c, ok := h.store.(interface {
+		GetObjectVersionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error)
+	}); ok {
+		return c.GetObjectVersionConsistent(bucket, key, versionID)
+	}
+	return h.store.GetObjectVersion(bucket, key, versionID)
+}
+
 // errFileUnknown: a plain file that may or may not be the null version's.
 var errFileUnknown = errors.New("cannot tell which object the file holds")
 
@@ -401,13 +412,7 @@ func (h *APIHandler) ownerOfFile(bucket, key, version string) (*metadata.ObjectM
 	if version == "" {
 		versionID = "null"
 	}
-	get := h.store.GetObjectVersion
-	if c, ok := h.store.(interface {
-		GetObjectVersionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error)
-	}); ok {
-		get = c.GetObjectVersionConsistent
-	}
-	found, err := get(bucket, key, versionID)
+	found, err := h.versionConsistent(bucket, key, versionID)
 	if errors.Is(err, metadata.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -810,12 +815,26 @@ func (h *APIHandler) ClusterReplicaGetHandler(secret string) http.HandlerFunc {
 		if version != "" {
 			w.Header().Set(CopyVersionHeader, version)
 		}
+		var body io.Reader = reader
+		if want := r.URL.Query().Get("range"); want != "" && r.Method == http.MethodGet {
+			var offset, length int64
+			if _, err := fmt.Sscanf(want, "%d,%d", &offset, &length); err != nil || offset < 0 || length < 0 || offset+length > size {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if _, err := reader.Seek(offset, io.SeekStart); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set(CopySizeHeader, strconv.FormatInt(size, 10))
+			body, size = io.LimitReader(reader, length), length
+		}
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
 			return
 		}
-		_, _ = io.Copy(w, reader)
+		_, _ = io.Copy(w, body)
 	}
 }
 
@@ -928,6 +947,11 @@ func (h *APIHandler) copyIsCurrent(w http.ResponseWriter, bucket, key, version, 
 // CopyETagHeader carries, on a replica-get answer, the ETag the sending node
 // recorded for its copy (metadata.CopyIndex), when it has one.
 const CopyETagHeader = "X-VaultS3-Copy-ETag"
+
+// CopySizeHeader carries the size of the whole file on an answer with only the
+// part asked for ("range" parameter, offset and length). A node older than
+// 5.0.19 sends the whole file, and not this.
+const CopySizeHeader = "X-VaultS3-Copy-Size"
 
 // CopyVersionHeader echoes, on a replica-get answer, the version it is about.
 // A node still on 5.0.14 ignores the version parameter and answers about the

@@ -31,11 +31,15 @@ func (w *ForgetOnWrite) Unwrap() Engine { return w.Engine }
 
 func (w *ForgetOnWrite) PutObject(bucket, key string, r io.Reader, size int64) (int64, string, error) {
 	w.forget.Forget(bucket, key, "")
+	// Again once it is in place: a copy from another node may have come, and
+	// recorded itself, while the body was still arriving.
+	defer w.forget.Forget(bucket, key, "")
 	return w.Engine.PutObject(bucket, key, r, size)
 }
 
 func (w *ForgetOnWrite) PutObjectVersion(bucket, key, versionID string, r io.Reader, size int64) (int64, string, error) {
 	w.forget.Forget(bucket, key, versionID)
+	defer w.forget.Forget(bucket, key, versionID)
 	return w.Engine.PutObjectVersion(bucket, key, versionID, r, size)
 }
 

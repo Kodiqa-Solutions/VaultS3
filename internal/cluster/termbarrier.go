@@ -18,6 +18,8 @@ var errCatchingUp = errors.New("cluster: the leader is still applying the previo
 // to apply, so a leader cut off from its peers held its first read until it
 // stepped down; the wait here is the caller's own timeout, and concurrent
 // first reads share one barrier.
+//
+// then, if given, runs once after the barrier and has to succeed too.
 type termBarrier struct {
 	ready atomic.Uint64 // the term in which this leader last caught up
 	mu    sync.Mutex
@@ -30,7 +32,7 @@ type barrierCall struct {
 	err  error
 }
 
-func (b *termBarrier) caughtUp(r *raft.Raft, timeout time.Duration) error {
+func (b *termBarrier) caughtUp(r *raft.Raft, timeout time.Duration, then func() error) error {
 	term := r.CurrentTerm()
 	if b.ready.Load() == term {
 		return nil
@@ -42,6 +44,9 @@ func (b *termBarrier) caughtUp(r *raft.Raft, timeout time.Duration) error {
 		b.cur = c
 		go func() {
 			c.err = r.Barrier(0).Error()
+			if c.err == nil && then != nil {
+				c.err = then()
+			}
 			if c.err == nil {
 				b.ready.Store(term)
 			}

@@ -61,3 +61,39 @@ func TestNotFoundIsToldFromOtherErrors(t *testing.T) {
 		}
 	}
 }
+
+// A restore empties the buckets and fills them step by step: a record missing
+// meanwhile may be a locked object's.
+func TestMissingDuringARestoreIsNotNotFound(t *testing.T) {
+	s, err := NewStore(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.PutObjectMeta(ObjectMeta{Bucket: "b", Key: "there"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(restoreStateBucket)
+		if err != nil {
+			return err
+		}
+		return b.Put(restoreInProgressKey, []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, metaErr := s.GetObjectMeta("b", "k")
+	_, versionErr := s.GetObjectVersion("b", "k", "null")
+	_, bucketErr := s.GetBucket("not restored yet")
+	if err := ApplyDefaultRetention(s, &ObjectMeta{Bucket: "not restored yet"}); err == nil {
+		t.Error("an object would be stored without a retention nobody could read")
+	}
+	for _, err := range []error{metaErr, versionErr, bucketErr} {
+		if !errors.Is(err, ErrShardUnavailable) || errors.Is(err, ErrRecordNotFound) {
+			t.Errorf("a record not restored yet: %v", err)
+		}
+	}
+	if _, err := s.GetObjectMeta("b", "there"); err != nil {
+		t.Errorf("a record already there: %v", err)
+	}
+}

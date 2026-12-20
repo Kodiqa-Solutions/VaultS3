@@ -1,9 +1,12 @@
 package s3
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
@@ -89,8 +92,9 @@ const (
 // ?versionId was ignored. An SSE-C source was read as its stored ciphertext and
 // then stored at the destination as if it were plaintext.
 //
-// On failure the response has been written and ok is false.
-func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, src copySource) (*metadata.ObjectMeta, storage.ReadSeekCloser, int64, bool) {
+// part says that the caller, UploadPartCopy, reads only the range the request
+// names. On failure the response has been written and ok is false.
+func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, src copySource, part bool) (*metadata.ObjectMeta, storage.ReadSeekCloser, int64, bool) {
 	if !h.store.BucketExists(src.bucket) {
 		writeS3Error(w, "NoSuchBucket", "Source bucket does not exist", http.StatusNotFound)
 		return nil, nil, 0, false
@@ -128,9 +132,14 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 
-	reader, size, err := h.readObjectData(src.bucket, src.key, meta.VersionID)
+	reader, size, err := h.copySourceData(r, meta, part)
 	if err != nil {
-		writeS3Error(w, "NoSuchKey", "Source object not found", http.StatusNotFound)
+		slog.Warn("the data of a copy source could not be read", "bucket", src.bucket, "key", src.key, "error", err)
+		if h.dataHolderFallback != nil {
+			writeS3Error(w, "SlowDown", "The source object's data is temporarily unavailable, please retry", http.StatusServiceUnavailable)
+		} else {
+			writeS3Error(w, "NoSuchKey", "Source object not found", http.StatusNotFound)
+		}
 		return nil, nil, 0, false
 	}
 
@@ -155,4 +164,68 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 		reader, size = plain, plainSize
 	}
 	return meta, reader, size, true
+}
+
+// FetchCopyFunc opens an object's stored data on another node that holds it. Only
+// length bytes from offset on have to be there (length < 0: to the end), but the
+// reader and the size are those of the whole object.
+type FetchCopyFunc func(ctx context.Context, meta metadata.ObjectMeta, offset, length int64) (storage.ReadSeekCloser, int64, error)
+
+// copySourceData opens the data meta describes: this node's copy if it is that
+// object's, else another node's. A copy is served by the node of its
+// destination, which may never have held the source, or still hold the object it
+// replaced: the copy failed, or stored the old bytes under the new checksums.
+func (h *ObjectHandler) copySourceData(r *http.Request, meta *metadata.ObjectMeta, part bool) (storage.ReadSeekCloser, int64, error) {
+	var unlock func()
+	if h.copies.Working() {
+		unlock = storage.LockObjectKeyShared(meta.Bucket, storage.VersionLockKey(meta.Key, meta.VersionID))
+	}
+	reader, size, err := h.readObjectData(meta.Bucket, meta.Key, meta.VersionID)
+	recorded, known := "", false
+	if err == nil {
+		recorded, known = h.copies.Lookup(meta.Bucket, meta.Key, meta.VersionID, size)
+	}
+	if unlock != nil {
+		unlock()
+	}
+	if h.dataHolderFallback == nil || h.fetchCopy == nil {
+		if err == nil && storage.IsDirMarker(meta.Key) && size == 0 && meta.Size > 0 {
+			_ = reader.Close()
+			return nil, 0, errMarkerDataLost
+		}
+		return reader, size, err
+	}
+	if err == nil {
+		behind := known && recorded != meta.ETag
+		if !behind && meta.SSECustomerKeyMD5 == "" { // an SSE-C object is stored larger than its size
+			behind = h.localCopyIsStale(meta, size) ||
+				h.localCopyNeedsContentCheck(meta.Bucket, meta, size) && !h.localCopyContentMatches(reader, meta)
+		}
+		if !behind {
+			return reader, size, nil
+		}
+		_ = reader.Close()
+	}
+	offset, length := int64(0), int64(-1)
+	if start, end, ok := parseCopyRange(r.Header.Get("X-Amz-Copy-Source-Range")); part && ok && meta.SSECustomerKeyMD5 == "" && start < meta.Size {
+		// A part of a large object: not all of it for every part.
+		offset, length = start, min(end, meta.Size-1)-start+1
+	}
+	return h.fetchCopy(r.Context(), *meta, offset, length)
+}
+
+// errMarkerDataLost: a server before 5.0.19 kept content under a key ending in /
+// in a bucket with versioning suspended, where it can no longer be told from the
+// data of the object of that name.
+var errMarkerDataLost = errors.New("the data stored under this folder name by an older version cannot be read")
+
+// parseCopyRange parses x-amz-copy-source-range, "bytes=START-END".
+func parseCopyRange(v string) (start, end int64, ok bool) {
+	a, b, found := strings.Cut(strings.TrimPrefix(v, "bytes="), "-")
+	if !found {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(a, 10, 64)
+	end, err2 := strconv.ParseInt(b, 10, 64)
+	return start, end, err1 == nil && err2 == nil && start >= 0 && end >= start
 }

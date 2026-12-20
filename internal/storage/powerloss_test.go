@@ -321,3 +321,34 @@ func TestDeletingAFolderMarkerKeepsTheObjectOfThatName(t *testing.T) {
 		t.Fatalf("the marker's folder is still there: %v", err)
 	}
 }
+
+// The same for the null version, which a bucket with versioning suspended
+// replaces in place: "a/" and "a" had one file.
+func TestFolderMarkerNullVersionKeepsTheObjectOfThatName(t *testing.T) {
+	fs, err := NewFileSystem(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.PutObjectVersion("b", "a", "null", strings.NewReader("data"), 4); err != nil {
+		t.Fatal(err)
+	}
+	for name, op := range map[string]func() error{
+		"PUT": func() error {
+			_, _, err := fs.PutObjectVersion("b", "a/", "null", strings.NewReader(""), 0)
+			return err
+		},
+		"DELETE": func() error { return fs.DeleteObjectVersion("b", "a/", "null") },
+	} {
+		if err := op(); err != nil {
+			t.Fatalf("%s a/: %v", name, err)
+		}
+		rc, size, err := fs.GetObjectVersion("b", "a", "null")
+		if err != nil || size != 4 {
+			t.Fatalf("%s a/ changed a: %d bytes, %v", name, size, err)
+		}
+		_ = rc.Close()
+	}
+	if _, _, err := fs.GetObjectVersion("b", "a/", "null"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the marker answers with the data of a: %v", err)
+	}
+}

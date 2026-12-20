@@ -70,35 +70,31 @@ func checkGetPreconditions(w http.ResponseWriter, r *http.Request, meta *metadat
 	return false
 }
 
-// checkPutPreconditions checks If-Match, If-None-Match on PUT for conditional writes.
-// Returns true if response was written (caller should return).
-func checkPutPreconditions(w http.ResponseWriter, r *http.Request, store metadata.StoreAPI, bucket, key string) bool {
-	im := r.Header.Get("If-Match")
-	inm := r.Header.Get("If-None-Match")
+// putPrecondition returns the check of If-Match and If-None-Match for a write, or
+// nil when the request has neither. PutObject alone honoured them: a conditional
+// multipart upload or copy replaced the object it was told not to.
+func (h *ObjectHandler) putPrecondition(r *http.Request, bucket, key string) func() error {
+	im, inm := r.Header.Get("If-Match"), r.Header.Get("If-None-Match")
 	if im == "" && inm == "" {
-		return false
+		return nil
 	}
-
-	meta, _ := store.GetObjectMeta(bucket, key)
-
-	if im != "" {
-		if meta == nil || !etagMatch(im, meta.ETag) {
-			writeS3Error(w, "PreconditionFailed", "At least one condition specified evaluated to false", http.StatusPreconditionFailed)
-			return true
+	failed := &reqError{"PreconditionFailed", "At least one condition specified evaluated to false", http.StatusPreconditionFailed}
+	return func() error {
+		// Up to date with the cluster, and an error is not "no object": both
+		// let a second writer take a lock file that already existed.
+		meta, err := h.store.GetObjectMetaConsistent(bucket, key)
+		if err != nil && !isMetaNotFound(err) {
+			return &reqError{"ServiceUnavailable", "The object's current state could not be read, please retry", http.StatusServiceUnavailable}
 		}
+		exists := err == nil && meta != nil && !meta.DeleteMarker // deleted is not there
+		if im != "" && (!exists || !etagMatch(im, meta.ETag)) {
+			return failed
+		}
+		if inm != "" && exists && etagMatch(inm, meta.ETag) {
+			return failed
+		}
+		return nil
 	}
-
-	if inm == "*" && meta != nil {
-		writeS3Error(w, "PreconditionFailed", "At least one condition specified evaluated to false", http.StatusPreconditionFailed)
-		return true
-	}
-
-	if inm != "" && inm != "*" && meta != nil && etagMatch(inm, meta.ETag) {
-		writeS3Error(w, "PreconditionFailed", "At least one condition specified evaluated to false", http.StatusPreconditionFailed)
-		return true
-	}
-
-	return false
 }
 
 // checkCopyPreconditions checks x-amz-copy-source-if-* headers.

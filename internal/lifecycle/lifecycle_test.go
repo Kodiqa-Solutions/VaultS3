@@ -347,3 +347,44 @@ func TestScan_AbortsStaleMultipartUploads(t *testing.T) {
 		t.Fatalf("fresh multipart parts should remain: %v", err)
 	}
 }
+
+// behindStore is a node that was down when the object was locked: only a read
+// that catches up with the cluster knows of it.
+type behindStore struct{ metadata.StoreAPI }
+
+func (s behindStore) GetObjectMetaConsistent(b, k string) (*metadata.ObjectMeta, error) {
+	m, err := s.GetObjectMeta(b, k)
+	if err == nil {
+		m.LegalHold = true
+	}
+	return m, err
+}
+
+func TestExpiryAsksTheClusterForTheLock(t *testing.T) {
+	store, engine := newTestStore(t), &mockEngine{}
+	w := NewWorker(behindStore{store}, engine, 3600, 0)
+	if err := store.CreateBucket("b"); err != nil {
+		t.Fatal(err)
+	}
+	m := metadata.ObjectMeta{Bucket: "b", Key: "k", ETag: "e", LastModified: 1}
+	if err := store.PutObjectMeta(m); err != nil {
+		t.Fatal(err)
+	}
+	if w.expireCurrent(m, "", time.Now().Unix()) || len(engine.deleted) > 0 {
+		t.Error("a held object was expired by a node that was behind")
+	}
+	// A key written again is not taken with its old delete marker.
+	dm := metadata.ObjectMeta{Bucket: "b", Key: "again", VersionID: "v1", DeleteMarker: true}
+	if err := store.PutObjectVersion(dm); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutObjectMeta(metadata.ObjectMeta{Bucket: "b", Key: "again", VersionID: "v2", IsLatest: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.removeLoneMarker(dm); err == nil {
+		t.Error("the marker was removed though the key was written again")
+	}
+	if cur, err := store.GetObjectMeta("b", "again"); err != nil || cur.VersionID != "v2" {
+		t.Errorf("the new version lost the key: %+v %v", cur, err)
+	}
+}

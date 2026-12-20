@@ -619,3 +619,112 @@ func (s bucketStore) GetObjectMetaConsistent(b, k string) (*metadata.ObjectMeta,
 	}
 	return s.StoreAPI.GetObjectMetaConsistent(b, k)
 }
+
+// A folder has no file to keep content in. An upload of content under such a
+// name was answered as stored, and lost.
+func TestUploadRefusesContentUnderAFolderName(t *testing.T) {
+	for _, versioning := range []string{"", "Suspended", "Enabled"} {
+		for _, content := range []string{"", "content"} {
+			h, store := newTestAPI(t)
+			if err := store.CreateBucket("b"); err != nil {
+				t.Fatal(err)
+			}
+			if versioning != "" {
+				if err := store.SetBucketVersioning("b", versioning); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tok := getToken(t, h)
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			fw, err := mw.CreateFormFile("file", "docs/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = fw.Write([]byte(content))
+			_ = mw.Close()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/buckets/b/upload", &body)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			req.Header.Set("Authorization", "Bearer "+tok)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			refuse := content != "" && versioning != "Enabled"
+			_, merr := store.GetObjectMeta("b", "docs/")
+			if (rr.Code != http.StatusOK) != refuse || (merr != nil) != refuse {
+				t.Errorf("versioning %q, content %q: status %d, recorded: %v, want refused: %v", versioning, content, rr.Code, merr == nil, refuse)
+			}
+		}
+	}
+}
+
+// With versioning enabled nothing is replaced, so neither an upload nor a delete
+// waits for a lock to be read.
+func TestVersionedConsoleWritesDoNotNeedTheLeader(t *testing.T) {
+	h, store := newTestAPI(t)
+	if err := store.CreateBucket("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetBucketVersioning("b", "Enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutObjectMeta(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v1", IsLatest: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.store = unsureStore{h.store, func() error { return metadata.ErrShardUnavailable }}
+	if cur, reason, err := h.replacedByUpload("b", "k", "Enabled"); err != nil || reason != "" || cur == nil {
+		t.Errorf("upload: %v %q %v", cur, reason, err)
+	}
+	if _, _, err := h.replacedByUpload("b", "k", ""); err == nil {
+		t.Error("an upload that replaces went on without reading the lock")
+	}
+	if err := h.consoleDeleteObject("b", "k"); err != nil {
+		t.Errorf("delete: %v", err)
+	}
+}
+
+func TestDashboardUploadGetsTheDefaultRetentionAndLeavesNoLock(t *testing.T) {
+	h, store := newTestAPI(t)
+	tok := getToken(t, h)
+	upload := func(bucket, name, content string) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write([]byte(content))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/buckets/"+bucket+"/upload", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+tok)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		done := make(chan struct{})
+		go func() { storage.LockCommit(bucket, name)(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the upload of %q left the key locked", bucket, name)
+		}
+	}
+	for _, versioning := range []string{"", "Enabled"} {
+		b := "worm" + strings.ToLower(versioning)
+		if err := store.CreateBucket(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetBucketDefaultRetention(b, "COMPLIANCE", 30); err != nil {
+			t.Fatal(err)
+		}
+		if versioning != "" {
+			if err := store.SetBucketVersioning(b, versioning); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upload(b, "doc", "content")
+		if m, err := store.GetObjectMeta(b, "doc"); err != nil || !metadata.Locked(m) {
+			t.Errorf("%s: no retention on an uploaded file: %+v %v", b, m, err)
+		}
+		upload(b, "x/", "1")
+		upload(b, "x/", "")
+	}
+}

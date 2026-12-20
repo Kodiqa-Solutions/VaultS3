@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -73,5 +74,30 @@ func TestBodyLockCoversTheInstall(t *testing.T) {
 	}
 	if !locked {
 		t.Fatal("the object was put in place without the lock")
+	}
+}
+
+// A failed check stops the write before it replaces the object, however the
+// engine reads: to the end, or exactly the size it was told.
+func TestBodyLockCheckFailsTheWrite(t *testing.T) {
+	bad := errors.New("locked meanwhile")
+	for name, size := range map[string]int64{"known size": 4, "unknown size": -1} {
+		b := NewBodyLock("b", name, strings.NewReader("data"), size)
+		b.Check = func() error {
+			if keyFree(name) {
+				t.Error("checked without the lock")
+			}
+			return bad
+		}
+		if _, err := io.ReadFull(b, make([]byte, 4)); size >= 0 && !errors.Is(err, bad) {
+			t.Errorf("%s: an exact read got %v", name, err)
+		}
+		if _, err := io.ReadAll(b); !errors.Is(err, bad) && size < 0 {
+			t.Errorf("%s: reading to the end got %v", name, err)
+		}
+		if err := b.Hold(); !errors.Is(err, bad) {
+			t.Errorf("%s: Hold: %v", name, err)
+		}
+		b.Release()
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -245,7 +246,14 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
 			return
 		}
-		if cur, err := m.store.GetObjectMeta(job.trigger.OutputBucket, outputKey); err == nil && cur != nil &&
+		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
+		defer storage.LockCommit(job.trigger.OutputBucket, outputKey)()
+		cur, err := m.store.GetObjectMetaConsistent(job.trigger.OutputBucket, outputKey)
+		if err != nil && !errors.Is(err, metadata.ErrRecordNotFound) {
+			slog.Error("lambda output not stored: cannot tell whether the output key is locked", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)
+			return
+		}
+		if err == nil && cur != nil &&
 			(cur.LegalHold || (cur.RetentionMode != "" && cur.RetentionUntil > 0 && time.Now().UTC().Unix() < cur.RetentionUntil)) {
 			slog.Error("lambda output not stored: the output key is locked", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey)
 			return
@@ -256,9 +264,6 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			contentType = "application/octet-stream"
 		}
 
-		// Held from the file to its record, as an S3 upload holds it: a delete from
-		// another node must not find the one without the other.
-		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
 		written, etag, err := m.engine.PutObject(job.trigger.OutputBucket, outputKey, bytes.NewReader(responseBody), int64(len(responseBody)))
 		if err != nil {
 			slog.Error("lambda error storing output", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)
@@ -268,14 +273,19 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 		// The metadata error used to be dropped, and the record carried no
 		// ETag. A failed write left bytes no metadata refers to, which the
 		// orphan reclaim later deletes, while the log said the output was stored.
-		if err := m.store.PutObjectMeta(metadata.ObjectMeta{
+		meta := metadata.ObjectMeta{
 			Bucket:       job.trigger.OutputBucket,
 			Key:          outputKey,
 			ContentType:  contentType,
 			Size:         written,
 			ETag:         etag,
 			LastModified: time.Now().Unix(),
-		}); err != nil {
+		}
+		err = metadata.ApplyDefaultRetention(m.store, &meta)
+		if err == nil {
+			err = m.store.PutObjectMeta(meta)
+		}
+		if err != nil {
 			slog.Error("lambda error recording output metadata", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "error", err)
 			return
 		}

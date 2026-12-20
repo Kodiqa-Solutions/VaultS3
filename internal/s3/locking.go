@@ -7,11 +7,11 @@ import (
 	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
 // PutObjectLegalHold handles PUT /{bucket}/{key}?legal-hold.
 func (h *ObjectHandler) PutObjectLegalHold(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	h.catchUp()
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
@@ -34,20 +34,22 @@ func (h *ObjectHandler) PutObjectLegalHold(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Get the version metadata
+	defer storage.LockCommit(bucket, key)()
+	if !h.caughtUp(w) {
+		return
+	}
 	meta, err := h.getVersionMeta(bucket, key, versionID)
 	if err != nil {
+		if metadataUnavailable(w, err) {
+			return
+		}
 		writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
 		return
 	}
 
 	meta.LegalHold = req.Status == "ON"
 
-	var werr error
-	if meta.VersionID != "" {
-		werr = h.store.UpdateObjectVersionMeta(*meta)
-	} else {
-		werr = h.store.PutObjectMeta(*meta)
-	}
+	werr := h.saveRecord(meta)
 	// A legal hold that reports success without being recorded is a compliance
 	// failure, not a performance detail.
 	if metaWriteFailed(w, werr, "PutObjectLegalHold", bucket, key) {
@@ -68,6 +70,9 @@ func (h *ObjectHandler) GetObjectLegalHold(w http.ResponseWriter, r *http.Reques
 
 	meta, err := h.getVersionMeta(bucket, key, versionID)
 	if err != nil {
+		if metadataUnavailable(w, err) {
+			return
+		}
 		writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
 		return
 	}
@@ -91,7 +96,6 @@ func (h *ObjectHandler) GetObjectLegalHold(w http.ResponseWriter, r *http.Reques
 
 // PutObjectRetention handles PUT /{bucket}/{key}?retention.
 func (h *ObjectHandler) PutObjectRetention(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	h.catchUp()
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
@@ -126,6 +130,10 @@ func (h *ObjectHandler) PutObjectRetention(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	defer storage.LockCommit(bucket, key)()
+	if !h.caughtUp(w) {
+		return
+	}
 	meta, err := h.getVersionMeta(bucket, key, versionID)
 	if err != nil {
 		if metadataUnavailable(w, err) {
@@ -148,12 +156,7 @@ func (h *ObjectHandler) PutObjectRetention(w http.ResponseWriter, r *http.Reques
 		meta.RetentionUntil = retainUntil.Unix()
 	}
 
-	var werr error
-	if meta.VersionID != "" {
-		werr = h.store.UpdateObjectVersionMeta(*meta)
-	} else {
-		werr = h.store.PutObjectMeta(*meta)
-	}
+	werr := h.saveRecord(meta)
 	if metaWriteFailed(w, werr, "PutObjectRetention", bucket, key) {
 		return
 	}
@@ -209,6 +212,9 @@ func (h *ObjectHandler) GetObjectRetention(w http.ResponseWriter, r *http.Reques
 
 	meta, err := h.getVersionMeta(bucket, key, versionID)
 	if err != nil {
+		if metadataUnavailable(w, err) {
+			return
+		}
 		writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
 		return
 	}
@@ -234,8 +240,31 @@ func (h *ObjectHandler) GetObjectRetention(w http.ResponseWriter, r *http.Reques
 
 // getVersionMeta retrieves metadata for a specific version or the latest.
 func (h *ObjectHandler) getVersionMeta(bucket, key, versionID string) (*metadata.ObjectMeta, error) {
+	if c, ok := h.store.(shardLeaderReader); ok {
+		if versionID != "" {
+			return c.GetObjectVersionConsistent(bucket, key, versionID)
+		}
+		return h.store.GetObjectMetaConsistent(bucket, key)
+	}
 	if versionID != "" {
 		return h.store.GetObjectVersion(bucket, key, versionID)
 	}
 	return h.store.GetObjectMeta(bucket, key)
+}
+
+// shardLeaderReader is a store with sharded metadata, which can read a version's
+// record from the leader of its shard.
+type shardLeaderReader interface {
+	GetObjectVersionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error)
+}
+
+// caughtUp is catchUp for a request that writes a record back as it read it: on
+// an old one it would undo, for example, a retention set since. It answers the
+// request when it returns false.
+func (h *ObjectHandler) caughtUp(w http.ResponseWriter) bool {
+	if h.catchUp() != nil {
+		writeS3Error(w, "ServiceUnavailable", "The object's current state could not be read, please retry", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }

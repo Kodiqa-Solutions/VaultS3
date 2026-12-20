@@ -1,7 +1,10 @@
 package cluster
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -387,4 +390,147 @@ func TestReadYourWritesApplyBarrier(t *testing.T) {
 	if _, err := follower.node.ApplyIndexed(cmd); err != ErrNotLeader {
 		t.Fatalf("follower ApplyIndexed: want ErrNotLeader, got %v", err)
 	}
+}
+
+// A node restarted from a snapshot, with no entry after it, counted as having
+// applied nothing: consistent reads there failed until somebody wrote something.
+func TestNodeRestoredFromASnapshotIsCaughtUp(t *testing.T) {
+	logs, snaps := raft.NewInmemStore(), raft.NewInmemSnapshotStore()
+	start := func(bootstrap bool) *Node {
+		t.Helper()
+		_, trans := raft.NewInmemTransport("node-0")
+		store, err := metadata.NewStore(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		n, err := newNodeWithDeps(ClusterConfig{NodeID: "node-0", Bootstrap: bootstrap}, store, raftDeps{transport: trans, logStore: logs, stable: logs, snapshots: snaps})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	n := start(true)
+	eventually(t, 10*time.Second, "a leader", n.IsLeader)
+	if err := createBucketOn(t, n, "b"); err != nil {
+		t.Fatal(err)
+	}
+	index := n.fsm.AppliedIndex()
+	if err := n.raft.Snapshot().Error(); err != nil {
+		t.Fatal(err)
+	}
+	_ = n.Shutdown()
+	if err := logs.DeleteRange(1, index); err != nil { // as raft does with entries in a snapshot
+		t.Fatal(err)
+	}
+	n = start(false)
+	defer func() { _ = n.Shutdown() }()
+	if n.fsm.AppliedIndex() >= index {
+		t.Skip("the entries were replayed, so this shows nothing")
+	}
+	if err := n.WaitForApply(index, time.Second); err != nil {
+		t.Errorf("a node that holds the state: %v", err)
+	}
+	if err := n.WaitForApply(index+1000, 50*time.Millisecond); err == nil {
+		t.Error("it claims entries nobody has written")
+	}
+}
+
+// A leader restarted from a snapshot told followers to wait for index 0, so one
+// that was behind read its old records as current. Nor may it name an index that
+// no FSM ever counts, such as a barrier's: the followers would wait for good.
+func TestRestoredLeaderNamesAnIndexFollowersReach(t *testing.T) {
+	for _, barrierLast := range []bool{false, true} {
+		logs, snaps := raft.NewInmemStore(), raft.NewInmemSnapshotStore()
+		var store *metadata.Store
+		start := func(bootstrap bool) *Node {
+			t.Helper()
+			_, trans := raft.NewInmemTransport("node-0")
+			s, err := metadata.NewStore(filepath.Join(t.TempDir(), "meta.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			store = s
+			n, err := newNodeWithDeps(ClusterConfig{NodeID: "node-0", Bootstrap: bootstrap, Secret: "s"}, s, raftDeps{transport: trans, logStore: logs, stable: logs, snapshots: snaps})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		n := start(true)
+		eventually(t, 10*time.Second, "a leader", n.IsLeader)
+		if err := createBucketOn(t, n, "b"); err != nil {
+			t.Fatal(err)
+		}
+		if barrierLast {
+			if err := n.raft.Barrier(0).Error(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := n.raft.Snapshot().Error(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := n.snapshotIndex()
+		_ = n.Shutdown()
+		if err := logs.DeleteRange(1, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		n = start(false)
+		eventually(t, 10*time.Second, "the leader again", n.IsLeader)
+		ask := func() uint64 {
+			t.Helper()
+			rr := httptest.NewRecorder()
+			n.ReadIndexHandler()(rr, askIndex("/cluster/readindex"))
+			var out struct{ Index uint64 }
+			if err := json.Unmarshal(rr.Body.Bytes(), &out); rr.Code != 200 || err != nil {
+				t.Fatalf("readindex: %d %s", rr.Code, rr.Body)
+			}
+			return out.Index
+		}
+		named := ask()
+		if named <= snapshot {
+			t.Errorf("barrier last %v: it named %d and holds the snapshot %d: a follower behind would not wait for it", barrierLast, named, snapshot)
+		}
+		// A follower counts as this FSM does.
+		if got := n.fsm.AppliedIndex(); got < named {
+			t.Errorf("barrier last %v: it named %d, which no FSM reaches (%d)", barrierLast, named, got)
+		}
+		if again := ask(); again != named {
+			t.Errorf("every read writes an entry: %d, then %d", named, again)
+		}
+		if bs, err := store.ListBuckets(); err != nil || len(bs) != 1 || bs[0].Name != "b" {
+			t.Errorf("the entry changed something: %v %v", bs, err)
+		}
+		_ = n.Shutdown()
+	}
+}
+
+// A setting that must be known everywhere was never confirmed: followers refused
+// to say how far they are, so each such change waited out its whole time.
+func TestFollowersSayHowFarTheyAre(t *testing.T) {
+	nodes := newRaftCluster(t, 3)
+	ld := leaderOf(nodes)
+	if err := createBucketOn(t, ld.node, "b"); err != nil {
+		t.Fatal(err)
+	}
+	for _, nd := range nodes {
+		nd.node.cfg.Secret = "s"
+		rr := httptest.NewRecorder()
+		nd.node.ReadIndexHandler()(rr, askIndex("/cluster/readindex?applied=1"))
+		if rr.Code != 200 {
+			t.Errorf("leader %v: %d %s", nd == ld, rr.Code, rr.Body)
+		}
+		rr = httptest.NewRecorder()
+		nd.node.ReadIndexHandler()(rr, askIndex("/cluster/readindex"))
+		if (rr.Code == 200) != (nd == ld) {
+			t.Errorf("leader %v answered a consistent read with %d", nd == ld, rr.Code)
+		}
+	}
+}
+
+func askIndex(path string) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	r.Header.Set(clusterSecretHeader, "s")
+	return r
 }

@@ -166,3 +166,6 @@ func (g *GuardedEngine) InvalidateBucketSize(bucket string) {
 		i.InvalidateBucketSize(bucket)
 	}
 }
+
+// FreeBytes is the space left on the filesystem of dir, if it can be told.
+func FreeBytes(dir string) (uint64, bool) { return freeBytes(dir) }

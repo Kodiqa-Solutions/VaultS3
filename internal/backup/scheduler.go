@@ -196,7 +196,11 @@ func (s *Scheduler) backupToTarget(target config.BackupTarget, backupType string
 			}
 			for _, obj := range objects {
 				after = obj.Key
-				if backupType == "incremental" && lastBackupTime > 0 && obj.LastModified < lastBackupTime {
+				if obj.DeleteMarker {
+					continue
+				}
+				if backupType == "incremental" && lastBackupTime > 0 && obj.LastModified < lastBackupTime &&
+					t.Has(obj.Bucket, obj.Key, obj.Size, obj.LastModified) {
 					continue
 				}
 				n, err := s.copyObject(t, obj)
@@ -261,7 +265,7 @@ func (s *Scheduler) copyObject(t Target, obj metadata.ObjectMeta) (int64, error)
 		return 0, err
 	}
 	defer reader.Close()
-	if err := t.Write(obj.Bucket, obj.Key, reader, size); err != nil {
+	if err := t.Write(obj.Bucket, obj.Key, reader, size, obj.LastModified); err != nil {
 		return 0, targetError{err}
 	}
 	return size, nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,7 +71,7 @@ func TestLocalTargetRestoreRoundTrip(t *testing.T) {
 	defer tgt.Close()
 
 	data := []byte("the quick brown fox")
-	if err := tgt.Write("b", "nested/path/obj.bin", bytes.NewReader(data), int64(len(data))); err != nil {
+	if err := tgt.Write("b", "nested/path/obj.bin", bytes.NewReader(data), int64(len(data)), 0); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
 	assertFileEquals(t, filepath.Join(dir, "b", "nested/path/obj.bin"), data)
@@ -83,7 +84,7 @@ func TestLocalTargetRejectsTraversal(t *testing.T) {
 	defer tgt.Close()
 
 	// Key must escape the base path entirely to trip the guard.
-	err := tgt.Write("b", "../../escape", bytes.NewReader([]byte("x")), 1)
+	err := tgt.Write("b", "../../escape", bytes.NewReader([]byte("x")), 1, 0)
 	if err == nil {
 		t.Fatal("expected path-traversal write to be rejected")
 	}
@@ -130,7 +131,18 @@ func TestIncrementalBackupCopiesOnlyChanged(t *testing.T) {
 		Incremental: true,
 	})
 
-	// A prior completed backup, finished one hour ago, is the incremental baseline.
+	// A prior completed backup, finished one hour ago, is the incremental
+	// baseline. It has old.txt, and not old-dated, which came in since with an
+	// older date (a migration, or the restore of a snapshot).
+	putObj(t, eng, store, "old-dated.txt", []byte("arrived late"), now.Add(-9*time.Hour))
+	tgt, err := NewLocalTarget(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tgt.Write("b", "old.txt", strings.NewReader("old data"), 8, now.Add(-2*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	untouched, _ := os.Stat(filepath.Join(targetDir, "b", "old.txt"))
 	if err := store.PutBackupRecord(metadata.BackupRecord{
 		ID:      "prev",
 		Type:    "full",
@@ -146,12 +158,13 @@ func TestIncrementalBackupCopiesOnlyChanged(t *testing.T) {
 		t.Fatalf("incremental backup: %v", err)
 	}
 
-	if rec.ObjectCount != 1 {
-		t.Fatalf("incremental copied %d objects, want 1 (only the changed one)", rec.ObjectCount)
+	if rec.ObjectCount != 2 {
+		t.Fatalf("incremental copied %d objects, want 2 (the changed one and the one it did not have)", rec.ObjectCount)
 	}
-	if _, err := os.Stat(filepath.Join(targetDir, "b", "old.txt")); err == nil {
+	if fi, err := os.Stat(filepath.Join(targetDir, "b", "old.txt")); err != nil || !os.SameFile(fi, untouched) {
 		t.Fatal("unchanged object was copied by incremental backup")
 	}
+	assertFileEquals(t, filepath.Join(targetDir, "b", "old-dated.txt"), []byte("arrived late"))
 	assertFileEquals(t, filepath.Join(targetDir, "b", "new.txt"), []byte("new data"))
 }
 
@@ -172,5 +185,38 @@ func TestListRecordsRoundTrip(t *testing.T) {
 	}
 	if len(records) != 1 || records[0].ID != "rec-1" {
 		t.Fatalf("ListRecords returned %+v, want one record rec-1", records)
+	}
+}
+
+// A folder marker became a file, every object in the folder then failed, and so
+// did the whole backup, each time. With versioning an object can have the name
+// of a folder too.
+func TestBackupOfFoldersAndObjectsOfOneName(t *testing.T) {
+	dir := t.TempDir()
+	tgt, err := NewLocalTarget(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(key, data string) {
+		t.Helper()
+		if err := tgt.Write("b", key, strings.NewReader(data), int64(len(data)), 1000); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if !tgt.Has("b", key, int64(len(data)), 1000) {
+			t.Errorf("%s: written and not there", key)
+		}
+	}
+	for run := 0; run < 2; run++ {
+		write("photos/", "")
+		write("photos/a.jpg", "jpg")
+		write("x", "object x")
+		write("x/y", "in folder x")
+		write("x", "object x")
+	}
+	assertFileEquals(t, filepath.Join(dir, "b", "photos", "a.jpg"), []byte("jpg"))
+	assertFileEquals(t, filepath.Join(dir, "b", "x", "y"), []byte("in folder x"))
+	assertFileEquals(t, filepath.Join(dir, "b", "x"+objectSuffix), []byte("object x"))
+	if tgt.Has("b", "x/y", 11, 2000) || tgt.Has("b", "none", 0, 0) {
+		t.Error("the target claims to hold what it does not")
 	}
 }

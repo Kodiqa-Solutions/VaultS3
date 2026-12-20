@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -98,6 +99,9 @@ type newObject struct {
 	// etag replaces the engine's ETag, for a multipart object whose ETag is
 	// the digest of its parts' digests.
 	etag string
+	// precondition, if set, has to hold for the write (If-Match and the like). It
+	// is asked before the body is read and again before the object is replaced.
+	precondition func() error
 }
 
 // writeObject stores o as the new current object of its key, the way the
@@ -120,11 +124,53 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 	// Enabled versioning adds a version and replaces nothing, which S3 allows
 	// on a locked object. The other two states replace a version in place, so a
 	// lock on it has to refuse the write, as a delete would be refused.
-	if versioning != "Enabled" {
-		if err := h.checkReplaceLock(o.bucket, o.key, versioning, o.bypassGovernance); err != nil {
-			return metadata.ObjectMeta{}, err
+	mayWrite := func() error {
+		// Asked before anything is replaced: an object is not stored without a
+		// default retention that cannot be read.
+		if _, err := h.store.GetBucket(o.bucket); errors.Is(err, metadata.ErrShardUnavailable) {
+			return &reqError{"ServiceUnavailable", "The bucket's settings could not be read, please retry", http.StatusServiceUnavailable}
+		}
+		if o.precondition != nil {
+			if err := o.precondition(); err != nil {
+				return err
+			}
+		}
+		if versioning == "Enabled" {
+			return nil
+		}
+		return h.checkReplaceLock(o.bucket, o.key, versioning, o.bypassGovernance)
+	}
+	if err := mayWrite(); err != nil {
+		return metadata.ObjectMeta{}, err
+	}
+	if storage.IsDirMarker(o.key) && versioning != "Enabled" {
+		// It has no file to keep a body in. Without versioning the content was
+		// always dropped, and clients that send some expect a 200. A suspended
+		// bucket used to keep it, in the file of the object "a", so there it is
+		// refused and not lost without a word.
+		first := make([]byte, 1)
+		if n, _ := io.ReadFull(o.body, first); n > 0 {
+			if versioning == "Suspended" {
+				return metadata.ObjectMeta{}, &reqError{"InvalidRequest", "A key ending in / is a folder and cannot hold data in a bucket with versioning suspended", http.StatusBadRequest}
+			}
+			slog.Warn("the content of a folder name is not kept in a bucket without versioning", "bucket", o.bucket, "key", o.key)
+			o.body = io.MultiReader(bytes.NewReader(first), o.body)
 		}
 	}
+	// And again once the body is here, which can take long, now with the key's
+	// commit lock: from then until the record is written nobody else deletes the
+	// object, or changes its lock or tags.
+	var commit storage.CommitHold
+	defer commit.Release()
+	finalCheck := storage.Patiently(mayWrite, func(err error) bool {
+		var re *reqError
+		return errors.As(err, &re) && re.status == http.StatusServiceUnavailable
+	})
+	body := storage.NewBodyCheck(o.body, o.size, func() error {
+		commit.Take(o.bucket, o.key)
+		return finalCheck()
+	})
+	o.body = body
 
 	var versionID string
 	var written int64
@@ -173,6 +219,11 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 		return metadata.ObjectMeta{}, err
 	}
 
+	// An engine that stopped before the end of the body never ran the check.
+	if err := body.Finish(); err != nil {
+		return metadata.ObjectMeta{}, err
+	}
+
 	// The local file now holds this write, whatever happens to the metadata
 	// next (see metadata.CopyIndex).
 	if h.copies.Working() {
@@ -211,9 +262,14 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 	if o.ssec != nil {
 		meta.SSECustomerKeyMD5 = o.ssec.keyMD5
 	}
-	h.applyObjectLock(o.lockFrom, &meta, o.bucket, now)
+	if err := h.applyObjectLock(o.lockFrom, &meta); err != nil {
+		return metadata.ObjectMeta{}, &metaWriteError{"read the default retention", err}
+	}
 
 	if !versioned {
+		if h.beforeDelete != nil { // active-active
+			metadata.CarryClock(h.store, &meta)
+		}
 		if err := h.store.PutObjectMeta(meta); err != nil {
 			return metadata.ObjectMeta{}, &metaWriteError{"PutObjectMeta", err}
 		}
@@ -267,8 +323,8 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 // does. replacedPlain reports that the new version is itself the null version,
 // which means such an object is being replaced rather than kept.
 func (h *ObjectHandler) demoteCurrent(bucket, key, newVersionID string) (replacedPlain bool, err error) {
-	old, gerr := h.store.GetObjectMeta(bucket, key)
-	if errors.Is(gerr, metadata.ErrShardUnavailable) {
+	old, gerr := h.store.GetObjectMetaConsistent(bucket, key)
+	if gerr != nil && !isMetaNotFound(gerr) {
 		return false, gerr // there may be a version to keep
 	}
 	if gerr != nil || old == nil {
@@ -282,8 +338,10 @@ func (h *ObjectHandler) demoteCurrent(bucket, key, newVersionID string) (replace
 			return true, nil
 		}
 		old.VersionID = nullVersionID
-	} else if old.VersionID == newVersionID {
-		// The null version replaces its own record.
+	} else {
+		// PutObjectVersion marks it no longer the latest, in the transaction
+		// that writes the new one. Writing the record back as read here undid a
+		// retention or legal hold set on it since.
 		return false, nil
 	}
 	old.IsLatest = false
@@ -300,7 +358,11 @@ func (h *ObjectHandler) checkReplaceLock(bucket, key, versioning string, bypassG
 		versionID = nullVersionID
 		// A null version written before versioning was turned on is still the
 		// latest pointer with no version id, and that is where its lock lives.
-		if cur, err := h.store.GetObjectMeta(bucket, key); err == nil && cur != nil && cur.VersionID == "" {
+		cur, err := h.store.GetObjectMetaConsistent(bucket, key)
+		if err != nil && !isMetaNotFound(err) {
+			return &reqError{"ServiceUnavailable", "The object lock state could not be read, please retry", http.StatusServiceUnavailable}
+		}
+		if err == nil && cur != nil && cur.VersionID == "" {
 			versionID = ""
 		}
 	}

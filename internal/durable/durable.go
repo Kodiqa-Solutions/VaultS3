@@ -142,8 +142,14 @@ func EnsureDir(root, dir string) error {
 	t.syncing[op] = struct{}{}
 	t.mu.Unlock()
 
-	var err error
+	// Looked at only now: a removal that ended before this point is seen here,
+	// and one that starts later takes its directory out of op. Recording one
+	// that is gone would leave the next of that name unsynced.
+	_, err := os.Lstat(dir)
 	for _, p := range todo {
+		if err != nil {
+			break
+		}
 		if err = SyncDir(filepath.Dir(p)); err != nil {
 			break
 		}
@@ -243,6 +249,9 @@ func Forget(root string) {
 // someone else: not being able to sync that is reported, and does not stop the
 // server from starting.
 func MkdirAll(path string, perm os.FileMode) error {
+	if path == "" {
+		return os.MkdirAll(path, perm) // an error, where Abs makes it the working directory
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err

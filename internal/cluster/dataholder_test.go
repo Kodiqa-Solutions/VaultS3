@@ -166,3 +166,33 @@ func TestForwardToDataHolderDoesNotBounce(t *testing.T) {
 		t.Fatal("a request that is already a fallback hop must not be forwarded again")
 	}
 }
+
+// What the node that has the record needs to answer the client: a holder that
+// cannot serve the data now is not one that lacks it, and the request is still
+// the client's own, not one sent by another node.
+func TestForwardToDataHolderTellsRetryFromMissing(t *testing.T) {
+	for status, want := range map[int]bool{http.StatusServiceUnavailable: true, http.StatusNotFound: false} {
+		marked := ""
+		peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			marked = r.Header.Get(dataFallbackHeader)
+			w.WriteHeader(status)
+		}))
+		ring := NewHashRing(64)
+		ring.AddNode("n1")
+		ring.AddNode("n2")
+		holders := ring.GetNodes("bkt", "obj", 2)
+		p := newTestProxy(holders[0], map[string]string{holders[1]: hostOf(t, peer)}, ring, 2)
+		req := httptest.NewRequest(http.MethodGet, "/bkt/obj", nil)
+		served, retry := p.ForwardToDataHolder(httptest.NewRecorder(), req, "bkt", "obj")
+		peer.Close()
+		if served || retry != want {
+			t.Errorf("peer answered %d: served %v, retry %v, want false, %v", status, served, retry, want)
+		}
+		if marked != holders[0] {
+			t.Errorf("the peer was not told who asks: %q", marked)
+		}
+		if got := req.Header.Get(dataFallbackHeader); got != "" {
+			t.Errorf("the client's request now looks sent by node %q", got)
+		}
+	}
+}
