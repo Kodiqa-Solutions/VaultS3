@@ -346,7 +346,7 @@ func TestForwardedUploadKeepsItsKey(t *testing.T) {
 	tok := consoleSession(t, h, store, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::b/*"},{"Effect":"Deny","Action":"s3:*","Resource":"arn:aws:s3:::b/secret/*"}]}`, false)
 	srv := httptest.NewServer(owner)
 	defer srv.Close()
-	h.SetClusterRouting(nil, func(string, string) (string, bool) { return strings.TrimPrefix(srv.URL, "http://"), true })
+	h.SetClusterRouting(nil, func(string, string) []string { return []string{strings.TrimPrefix(srv.URL, "http://")} })
 	names := []string{"secret\tarrow.txt", "dir/plain.txt", "dir/quote\"s.txt", "dir/žuti čaj 100%.txt", "dir/zero\u200bwidth"}
 	for _, name := range names {
 		uploadAs(t, h, tok, "b", name, "x")

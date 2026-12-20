@@ -21,7 +21,7 @@ func TestForwardedUploadRefusalIsAnswered403(t *testing.T) {
 	defer owner.Close()
 	h, store := newTestAPI(t)
 	store.CreateBucket("b")
-	h.SetClusterRouting(nil, func(bucket, key string) (string, bool) { return strings.TrimPrefix(owner.URL, "http://"), true })
+	h.SetClusterRouting(nil, func(bucket, key string) []string { return []string{strings.TrimPrefix(owner.URL, "http://")} })
 	tok := sessionWithPolicy(t, h, store, "dave", `{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::b","arn:aws:s3:::b/*"]}]}`)
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)

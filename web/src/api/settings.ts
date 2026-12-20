@@ -54,8 +54,8 @@ export function getSettings(): Promise<Settings> {
   return apiFetch<Settings>('/settings')
 }
 
-export function changeCredentials(currentSecretKey: string, newAccessKey: string, newSecretKey: string): Promise<{ message: string }> {
-  return apiFetch<{ message: string }>('/settings/credentials', {
+export function changeCredentials(currentSecretKey: string, newAccessKey: string, newSecretKey: string): Promise<{ message: string; warning?: string }> {
+  return apiFetch<{ message: string; warning?: string }>('/settings/credentials', {
     method: 'PUT',
     body: JSON.stringify({ currentSecretKey, newAccessKey, newSecretKey }),
   })

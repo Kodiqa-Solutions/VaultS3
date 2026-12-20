@@ -159,6 +159,14 @@ func (h *Handler) SetPlacementReplicator(fn func(bucket, key, versionID, etag st
 	h.objects.replicatePlacement = fn
 }
 
+// ReplicatePlacement copies an object just written on this node to the others
+// of its replica set, for a writer outside this package (the dashboard).
+func (h *Handler) ReplicatePlacement(bucket, key, versionID, etag string, size int64) {
+	if h.objects.replicatePlacement != nil {
+		h.objects.replicatePlacement(bucket, key, versionID, etag, size)
+	}
+}
+
 // SetKeyManager wires the per-bucket encryption key manager (may be nil).
 // SetClusterConverge wires a wait that blocks until the rest of the cluster has
 // applied everything this node has. Enabling bucket encryption uses it: a node

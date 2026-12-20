@@ -2,8 +2,14 @@ package cluster
 
 import (
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/middleware"
 )
@@ -37,6 +43,10 @@ func markForwardedClient(out *http.Request, secret string) {
 	out.Header.Del(ClientIPHeader)
 	out.Header.Del(ClientTLSHeader)
 	out.Header.Del(clusterSecretHeader)
+	// The proxy drops every header the client names in Connection, and would drop
+	// the ones set here and X-VaultS3-Proxy with them: the next node then took the
+	// request for this node's own, and this node's address for the client's.
+	out.Header.Del("Connection")
 	if secret == "" {
 		return
 	}
@@ -54,6 +64,58 @@ func markForwardedClient(out *http.Request, secret string) {
 	}
 	out.Header.Set(ClientIPHeader, ip)
 	out.Header.Set(clusterSecretHeader, secret)
+}
+
+// FromPeer reports a call another node makes itself, proven by the cluster secret.
+//
+// A node also attaches the secret to what it sends on for a client, before anybody
+// has checked who that is. So a path one node does not know, because it runs an older
+// version or has the feature off, is an object's to it, and would arrive at the next
+// node as that node's own call: without any key, a client could have used every
+// endpoint meant for nodes that way. What was sent on is never such a call.
+//
+// A node before 5.0.21 can be made to drop the headers looked at here, so an
+// endpoint such a node does not know needs SignedByPeer.
+func FromPeer(r *http.Request, secret string) bool {
+	if IsProxied(r) || r.Header.Get(ClientIPHeader) != "" || r.Header.Get(ClientTLSHeader) != "" {
+		return false
+	}
+	return secret != "" && hmac.Equal([]byte(r.Header.Get(clusterSecretHeader)), []byte(secret))
+}
+
+// peerCallHeader carries the signature of a call a node makes itself.
+const peerCallHeader = "X-VaultS3-Peer-Call"
+
+// peerCallAge is how old a signed call may be, the clocks' difference included.
+const peerCallAge = 15 * time.Minute
+
+func peerCallSignature(r *http.Request, secret, at string, body []byte) string {
+	sum := sha256.Sum256(body)
+	m := hmac.New(sha256.New, []byte(secret))
+	_, _ = fmt.Fprintf(m, "peer call\x00%s\x00%s\x00%s\x00%x", r.Method, r.URL.Path, at, sum)
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// SignPeerCall proves that a node makes this call itself. Unlike the secret, which
+// any node adds to what it sends on for a client, the signature is never added on
+// the way, by no version.
+func SignPeerCall(r *http.Request, secret string, body []byte) {
+	at := strconv.FormatInt(time.Now().Unix(), 10)
+	r.Header.Set(clusterSecretHeader, secret)
+	r.Header.Set(peerCallHeader, at+":"+peerCallSignature(r, secret, at, body))
+}
+
+// SignedByPeer reports a call signed with SignPeerCall.
+func SignedByPeer(r *http.Request, secret string, body []byte) bool {
+	if !FromPeer(r, secret) {
+		return false
+	}
+	at, signature, _ := strings.Cut(r.Header.Get(peerCallHeader), ":")
+	unix, err := strconv.ParseInt(at, 10, 64)
+	if err != nil || time.Since(time.Unix(unix, 0)).Abs() > peerCallAge {
+		return false
+	}
+	return hmac.Equal([]byte(signature), []byte(peerCallSignature(r, secret, at, body)))
 }
 
 // TrustForwardedClient wraps the S3 handler on a clustered node. A request a

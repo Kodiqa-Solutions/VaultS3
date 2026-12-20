@@ -3,7 +3,6 @@ package cluster
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,12 +29,7 @@ const clusterSecretHeader = "X-Cluster-Secret"
 // refuses inter-node requests instead of serving them to anyone, and the server
 // refuses to start in that state, so the only way to reach this branch is a
 // misconfiguration that has already been reported loudly.
-func (n *Node) authOK(r *http.Request) bool {
-	if n.cfg.Secret == "" {
-		return false
-	}
-	return hmac.Equal([]byte(r.Header.Get(clusterSecretHeader)), []byte(n.cfg.Secret))
-}
+func (n *Node) authOK(r *http.Request) bool { return FromPeer(r, n.cfg.Secret) }
 
 // ClusterStatus is the response for the /cluster/status endpoint.
 type ClusterStatus struct {

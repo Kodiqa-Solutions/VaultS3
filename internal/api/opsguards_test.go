@@ -182,11 +182,11 @@ func TestForwardUploadUsesTLSWhenEnabled(t *testing.T) {
 	defer owner.Close()
 	addr := strings.TrimPrefix(owner.URL, "http://")
 
-	if _, err := h.forwardUpload(addr, "b", "k", "text/plain", bytes.NewReader([]byte("x"))); err != nil {
+	if _, err := h.forwardUpload(httptest.NewRequest("POST", "/", nil), addr, "b", "k", "text/plain", bytes.NewReader([]byte("x"))); err != nil {
 		t.Fatalf("plain cluster: %v", err)
 	}
 	h.cfg.Server.TLS.Enabled = true
-	_, err := h.forwardUpload(addr, "b", "k", "text/plain", bytes.NewReader([]byte("x")))
+	_, err := h.forwardUpload(httptest.NewRequest("POST", "/", nil), addr, "b", "k", "text/plain", bytes.NewReader([]byte("x")))
 	if err == nil || !strings.Contains(err.Error(), "HTTPS client") {
 		t.Fatalf("TLS cluster talking to a plain owner: %v, want the https attempt to be refused", err)
 	}

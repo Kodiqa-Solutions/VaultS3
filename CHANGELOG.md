@@ -6,6 +6,48 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.21] - 2026-12-20
+### Security
+- **On a cluster, a new admin password holds on every node.** It was changed only on
+  the node that served the request: the others went on accepting the old password,
+  in the dashboard and as S3 key, also after a restart. The change now reaches every
+  node and ends all dashboard sessions. A node that did not take it is named, and
+  needs the change made there too. If you changed the password of a cluster in the
+  dashboard before, change it once more after the upgrade.
+- On a cluster, the endpoints nodes use among themselves no longer accept a request
+  that a node only sent on for a client. A node adds the cluster secret before anybody
+  has checked who the client is, so an endpoint that one node did not know (an older
+  version, or a feature that is off there) could be reached on another node without
+  any key.
+- On a cluster, a client can no longer hide its address from address limits, blocked
+  addresses and `aws:SourceIp` by naming internal headers in its `Connection` header.
+
+### Fixed
+- **Deleting the folder marker `a/` in the dashboard no longer deletes the object `a`.**
+  The slash at the end of the name was cut off. This could happen on any server whose
+  bucket has both: with versioning enabled the object can be restored from its
+  versions, with versioning suspended it was gone. Object lock was respected, and
+  deleting several files at once was not affected. A download of `a/` gave the
+  content of `a`.
+- **On a cluster, the dashboard works whichever node answers.** Each node knew only
+  the logins it had issued itself. Behind a load balancer the next request could
+  sign the user out, and a file that another node is responsible for could not be
+  uploaded, downloaded or deleted: in a test with three nodes 24 of 30 uploads
+  failed. A node now asks the one that issued a login whether it is valid. Broken
+  since 4.4.56.
+- **On a cluster, a file uploaded in the dashboard is copied to the other nodes at
+  once**, like an S3 upload, and so is the version a rollback creates. It was on one
+  node only until the replica repair ran, every 10 minutes by default.
+- On a cluster, deleting a file in the dashboard removes its copies on the other nodes.
+  They stayed until `storage reclaim` was run.
+- On a cluster, the dashboard finds an object's data on whichever node has it, and
+  does not serve an outdated copy. It looked only on the node that answered.
+- On a cluster, address limits of a user and `aws:SourceIp` conditions see the
+  client's address, not that of the node that sent a dashboard request on.
+- On a cluster, dashboard uploads work when the dashboard has a port of its own
+  (`console_port`), when the nodes use their own TLS certificates, for files that take
+  longer than 10 minutes, and when the node a file belongs on has just gone down.
+
 ## [5.0.20] - 2026-12-20
 ### Security
 - **In the dashboard, an explicit `Deny` is final again when an external

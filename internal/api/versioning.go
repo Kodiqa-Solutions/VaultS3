@@ -213,7 +213,7 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reader, size, err := h.getVersionData(req.Bucket, req.Key, req.VersionID)
+	reader, size, err := h.openData(oldMeta)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "version data not found")
 		return
@@ -234,6 +234,8 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, writeStatus(err), "could not write the new version: "+err.Error())
 		return
 	}
+
+	h.fileWritten(req.Bucket, req.Key, newVersionID, etag)
 
 	// The new version carries the old one's content and content headers. Lock
 	// state is not copied, as with an S3 copy: the bucket default applies.
@@ -262,6 +264,7 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "rollback not recorded: "+err.Error())
 		return
 	}
+	h.copyToReplicas(req.Bucket, req.Key, newVersionID, etag, written)
 	if h.onReplication != nil {
 		h.onReplication("s3:ObjectCreated:Put", req.Bucket, req.Key, written, etag, newVersionID)
 	}

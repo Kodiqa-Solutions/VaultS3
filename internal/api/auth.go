@@ -55,7 +55,7 @@ func (h *APIHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logins.succeed(ip)
 
-	token, err := h.jwtService().Generate("admin", 24*time.Hour)
+	token, err := h.newSession("admin", 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
@@ -214,7 +214,7 @@ func (h *APIHandler) issueOIDCSession(w http.ResponseWriter, claims *OIDCClaims)
 		}
 	}
 
-	token, err := h.jwtService().Generate(userName, 24*time.Hour)
+	token, err := h.newSession(userName, 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
@@ -399,11 +399,7 @@ func (h *APIHandler) authenticateUser(r *http.Request) (string, error) {
 		if token == auth {
 			return "", fmt.Errorf("invalid authorization format")
 		}
-		claims, err := h.jwtService().Validate(token)
-		if err != nil {
-			return "", err
-		}
-		return claims.Sub, nil
+		return h.sessionUser(token)
 	}
 
 	// Fall back to the query parameter, but only for the browser download links
@@ -411,11 +407,7 @@ func (h *APIHandler) authenticateUser(r *http.Request) (string, error) {
 	// Referer headers, so it is accepted on the handful of routes a browser
 	// navigates to directly and nowhere else.
 	if token := r.URL.Query().Get("token"); token != "" && allowsTokenInURL(r.Method, r.URL.Path) {
-		claims, err := h.jwtService().Validate(token)
-		if err != nil {
-			return "", err
-		}
-		return claims.Sub, nil
+		return h.sessionUser(token)
 	}
 
 	return "", fmt.Errorf("missing authorization")

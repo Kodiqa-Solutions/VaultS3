@@ -64,6 +64,30 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.21
+
+Nothing to migrate, and rolling back to 5.0.20 is safe. On a single server the only
+change is the fix for folder markers in the dashboard.
+
+On a cluster, if the admin password was ever changed in the dashboard, change it once
+more when every node runs 5.0.21: before, the change stayed on one node and the others
+still accept the old password. Give the cluster a secret of its own if `cluster.secret`
+is the same as the admin secret key: whoever knows it controls the nodes, whatever the
+admin password is. The Helm chart uses the admin secret key when the Secret has no
+`cluster-secret`. The log and the dashboard point it out.
+
+A node added later, or started with an empty metadata folder, begins with the admin
+password in its configuration. After a password change, change it there too before you
+add a node.
+
+`storage reclaim` frees the space of files deleted in
+the dashboard before the upgrade.
+
+On a cluster, users sign in to the dashboard once more after the upgrade. Until every
+node runs 5.0.21 the dashboard behaves as before: logins and files are only handled
+between upgraded nodes. A load balancer no longer needs to keep a dashboard user on
+one node.
+
 ## Upgrading to 5.0.20
 
 Nothing to migrate, and rolling back to 5.0.19 is safe.

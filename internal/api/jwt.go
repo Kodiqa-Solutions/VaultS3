@@ -25,6 +25,10 @@ type JWTClaims struct {
 	Sub string `json:"sub"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
+	// Node is the cluster node that issued the session (see clustersession.go).
+	Node string `json:"node,omitempty"`
+	// Forward is a node's own session for a file it sends on, not a person's.
+	Forward bool `json:"fwd,omitempty"`
 }
 
 // NewJWTService signs sessions with key, which must be random and per
@@ -69,12 +73,16 @@ func mustRandomKey() []byte {
 }
 
 func (j *JWTService) Generate(subject string, ttl time.Duration) (string, error) {
+	return j.generate(subject, ttl, "")
+}
+
+func (j *JWTService) generate(subject string, ttl time.Duration, node string) (string, error) {
+	return j.issue(JWTClaims{Sub: subject, Node: node}, ttl)
+}
+
+func (j *JWTService) issue(claims JWTClaims, ttl time.Duration) (string, error) {
 	header := jwtHeader{Alg: "HS256", Typ: "JWT"}
-	claims := JWTClaims{
-		Sub: subject,
-		Iat: time.Now().Unix(),
-		Exp: time.Now().Add(ttl).Unix(),
-	}
+	claims.Iat, claims.Exp = time.Now().Unix(), time.Now().Add(ttl).Unix()
 
 	headerJSON, err := json.Marshal(header)
 	if err != nil {

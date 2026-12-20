@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/api"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/cluster"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/replication"
@@ -205,12 +206,37 @@ func resolveJWTSigningKey(store *metadata.Store) ([]byte, error) {
 func (s *Server) requireClusterSecret(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		secret := s.cfg.Cluster.Secret
-		if secret == "" || !hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(secret)) {
+		if !cluster.FromPeer(r, secret) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		next(w, r)
 	}
+}
+
+// forwardedClient restores the client's own address on a request another node
+// sent on, for IP rules, conditions, rate limits and the audit log.
+func (s *Server) forwardedClient(next http.Handler) http.Handler {
+	if s.clusterNode == nil {
+		return next
+	}
+	return cluster.TrustForwardedClient(s.cfg.Cluster.Secret, next)
+}
+
+// consoleFromPeers serves the dashboard API on the S3 port to the other nodes
+// only. For anybody else the path is that of an object in the bucket "api".
+func (s *Server) consoleFromPeers(console, s3 http.Handler) http.Handler {
+	console, s3 = s.forwardedClient(console), s.forwardedClient(s3)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secret := s.cfg.Cluster.Secret
+		peer := secret != "" && hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(secret))
+		if peer && r.Header.Get(api.ForwardedConsoleHeader) != "" {
+			console.ServeHTTP(w, r)
+			return
+		}
+		r.Header.Del(api.ForwardedConsoleHeader) // or this node would send it on
+		s3.ServeHTTP(w, r)
+	})
 }
 
 // maxSyncRequestBody bounds a /_replication/sync request, a small JSON
@@ -227,7 +253,7 @@ const maxSyncRequestBody = 64 << 10
 // every active-active sync was refused with 403 and nothing replicated.
 func (s *Server) requireReplicationPeer(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if secret := s.cfg.Cluster.Secret; secret != "" && hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(secret)) {
+		if cluster.FromPeer(r, s.cfg.Cluster.Secret) {
 			next(w, r)
 			return
 		}
@@ -324,11 +350,7 @@ func (s *Server) metricsHandler() http.Handler {
 // metricsCallerIsTrusted reports whether the scrape carries the cluster secret,
 // which is how a monitoring sidecar inside the deployment identifies itself.
 func (s *Server) metricsCallerIsTrusted(r *http.Request) bool {
-	secret := s.cfg.Cluster.Secret
-	if secret == "" {
-		return false
-	}
-	return hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(secret))
+	return cluster.FromPeer(r, s.cfg.Cluster.Secret)
 }
 
 // bucketLabelFilter buffers the metrics body and drops the per-bucket series.

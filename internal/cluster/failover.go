@@ -91,6 +91,30 @@ func (f *FailoverProxy) ShouldProxy(bucket, key string) string {
 	return holders[0]
 }
 
+// UploadTargets returns the addresses of the nodes a file uploaded in the dashboard
+// may be stored on, best first, with "" for this one: its holders, those last that
+// are known to be down.
+func (f *FailoverProxy) UploadTargets(bucket, key string) []string {
+	var up, down []string
+	addrs := f.NodeAddrs()
+	holders := f.ring.GetNodes(bucket, key, f.dataReplicas(bucket))
+	for _, id := range holders {
+		switch addr := addrs[id]; {
+		case id == f.node.NodeID():
+			up = append(up, "")
+		case addr == "":
+		case f.detector != nil && f.detector.IsNodeDown(id):
+			down = append(down, addr)
+		default:
+			up = append(up, addr)
+		}
+	}
+	if len(up)+len(down) == 0 {
+		return []string{""} // no other node is known yet
+	}
+	return append(up, down...)
+}
+
 // SetReplicaPolicy wires a per-bucket replica count, so a bucket holding data
 // that is cheap to recreate can be stored once while the rest keeps its copies
 // (issue #39). Unset means every bucket uses the cluster default.

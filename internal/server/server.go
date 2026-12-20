@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -431,6 +430,9 @@ func New(cfg *config.Config) (*Server, error) {
 			return nil, fmt.Errorf("cluster.enabled is true but cluster.secret is empty: " +
 				"inter-node endpoints are served on the API port and are authenticated with this secret, " +
 				"so set cluster.secret (or VAULTS3_CLUSTER_SECRET) to a value shared by every node")
+		}
+		if cfg.Cluster.Secret == cfg.Auth.AdminSecretKey {
+			slog.Warn("cluster.secret is the admin secret key: whoever knows it controls the nodes, also after the admin password is changed. Give the cluster a secret of its own")
 		}
 		// Sharding splits object metadata across independent Raft groups, so the
 		// shard count fixes which bucket lives in which group and cannot change
@@ -1366,12 +1368,17 @@ func (s *Server) Run() error {
 	if s.failoverProxy != nil && s.clusterProxy != nil {
 		apiHandler.SetClusterRouting(
 			func(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
+				if cluster.IsProxied(r) {
+					return false // the node that sent it on chose this one
+				}
+				r.Header.Set(api.ForwardedConsoleHeader, "1")
 				return s.failoverProxy.ForwardWithRetry(w, r, bucket, key)
 			},
-			func(bucket, key string) (string, bool) {
-				return s.clusterProxy.OwnerAPIAddr(bucket, key)
-			},
+			s.failoverProxy.UploadTargets,
 		)
+		apiHandler.SetObjectOpener(s.s3h.OpenObjectData)
+		apiHandler.SetPlacementReplicator(s.s3h.ReplicatePlacement)
+		apiHandler.SetReplicaReaper(s.reapElsewhere)
 		// Cluster-wide capacity rollup: this node aggregates every node's
 		// /api/v1/system for the mc-admin-info style view.
 		apiHandler.SetClusterInfo(s.cfg.Cluster.NodeID, s.clusterProxy.NodeAddrs, s.cfg.Cluster.Secret)
@@ -1528,8 +1535,14 @@ func (s *Server) Run() error {
 		mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/dashboard/favicon.svg", http.StatusMovedPermanently)
 		})
-		mux.Handle("/api/v1/", middleware.Compress(apiHandler))
+		mux.Handle("/api/v1/", s.forwardedClient(middleware.Compress(apiHandler)))
 		mux.Handle("/dashboard/", middleware.Compress(dashboard.Handler(s.cfg.Server.BasePath, s.cfg.Server.TrustForwardedPrefix)))
+	}
+
+	if splitConsole && s.clusterNode != nil {
+		// The other nodes know this one by its S3 port.
+		mux.Handle("/api/v1/", s.consoleFromPeers(middleware.Compress(apiHandler), s.s3h))
+		mux.Handle("/api/v1", s.forwardedClient(s.s3h)) // or the mux redirects the object "v1" to "v1/"
 	}
 
 	// Register pprof endpoints when debug mode is enabled
@@ -1556,8 +1569,7 @@ func (s *Server) Run() error {
 			// port, so require the cluster secret when one is configured.
 			// Fails closed: an unset secret refuses, it does not wave the request
 			// through (security assessment finding 7).
-			if s.cfg.Cluster.Secret == "" ||
-				!hmac.Equal([]byte(r.Header.Get("X-Cluster-Secret")), []byte(s.cfg.Cluster.Secret)) {
+			if !cluster.FromPeer(r, s.cfg.Cluster.Secret) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -1617,6 +1629,8 @@ func (s *Server) Run() error {
 		// handler instead of falling through to the S3 bucket handler.
 		mux.HandleFunc("/cluster/ownership", ownershipHandler)
 		mux.HandleFunc("/cluster/ownership/", ownershipHandler)
+		mux.HandleFunc("/cluster/admin-credentials", apiHandler.ClusterCredentialsHandler(s.cfg.Cluster.Secret))
+		mux.HandleFunc("/cluster/console-session", apiHandler.ClusterConsoleSessionHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/sysinfo", apiHandler.ClusterSysInfoHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/reclaim", apiHandler.ClusterReclaimHandler(s.cfg.Cluster.Secret))
 		mux.HandleFunc("/cluster/multipart-list", apiHandler.ClusterMultipartListHandler(s.cfg.Cluster.Secret))
@@ -1654,11 +1668,7 @@ func (s *Server) Run() error {
 	// The middleware restores the client's own address for IP rules, rate
 	// limiting, aws:SourceIp and the audit log, but only when the forwarding
 	// request proves it with the cluster secret.
-	if s.clusterNode != nil {
-		mux.Handle("/", cluster.TrustForwardedClient(s.cfg.Cluster.Secret, s.s3h))
-	} else {
-		mux.Handle("/", s.s3h)
-	}
+	mux.Handle("/", s.forwardedClient(s.s3h))
 
 	// Wrap mux with middleware: panic recovery (outermost) → security headers → request ID → latency → mux
 	var handler http.Handler = mux
@@ -1879,6 +1889,8 @@ func (s *Server) Run() error {
 		interNodeAddr := fmt.Sprintf("%s:%d", s.cfg.Server.InterNodeAddress, s.cfg.Server.InterNodePort)
 		interNodeMux := http.NewServeMux()
 		interNodeMux.HandleFunc("/cluster/status", s.clusterNode.StatusHandler())
+		interNodeMux.HandleFunc("/cluster/admin-credentials", apiHandler.ClusterCredentialsHandler(s.cfg.Cluster.Secret))
+		interNodeMux.HandleFunc("/cluster/console-session", apiHandler.ClusterConsoleSessionHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/sysinfo", apiHandler.ClusterSysInfoHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/reclaim", apiHandler.ClusterReclaimHandler(s.cfg.Cluster.Secret))
 		interNodeMux.HandleFunc("/cluster/multipart-list", apiHandler.ClusterMultipartListHandler(s.cfg.Cluster.Secret))

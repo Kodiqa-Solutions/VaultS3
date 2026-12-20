@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -336,6 +337,9 @@ func (h *APIHandler) consoleDeleteObject(bucket, key string) error {
 	if err := h.store.DeleteObjectMeta(bucket, key); err != nil {
 		return &deleteNotRecordedError{op: "DeleteObjectMeta", err: err}
 	}
+	if storage.KeyProblem(key) == "" {
+		h.reapElsewhere(bucket, key, "")
+	}
 	if h.onReplication != nil {
 		h.onReplication("s3:ObjectRemoved:Delete", bucket, key, 0, "", "")
 	}
@@ -421,20 +425,31 @@ func (h *APIHandler) getLatestObject(bucket, key string) (io.ReadCloser, int64, 
 	// path: read without one, "%2E/secret/doc" (a dot the URL does not
 	// redirect) served secret/doc past the policy written for it, and
 	// ".vs/k/<id>" served a deleted version.
-	meta, _ := h.store.GetObjectMeta(bucket, key)
+	meta, err := h.store.GetObjectMetaConsistent(bucket, key)
+	if errors.Is(err, metadata.ErrShardUnavailable) {
+		return nil, 0, nil, err // it may well exist
+	}
 	if meta == nil || meta.DeleteMarker {
 		return nil, 0, meta, errObjectNotFound
 	}
-	versionID := ""
-	if meta != nil {
-		versionID = meta.VersionID
-	}
-	r, sz, err := h.getVersionData(bucket, key, versionID)
+	r, sz, err := h.openData(meta)
 	if err == nil && sz == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
 		_ = r.Close()
 		return nil, 0, meta, errors.New("the content of this folder name was stored by an older version and cannot be read")
 	}
 	return r, sz, meta, err
+}
+
+// openData opens the data of the object or version meta describes. On a cluster
+// this node may not have it, or still have what it replaced: the dashboard looked
+// only here, and answered "not found" for objects the S3 API served.
+func (h *APIHandler) openData(meta *metadata.ObjectMeta) (io.ReadCloser, int64, error) {
+	if h.openObject == nil {
+		return h.getVersionData(meta.Bucket, meta.Key, meta.VersionID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return h.openObject(ctx, *meta)
 }
 
 // getVersionData opens the bytes of one version. The "null" version names an
@@ -469,6 +484,11 @@ func (h *APIHandler) handleDownload(w http.ResponseWriter, r *http.Request, buck
 	}
 	reader, size, meta, err := h.getLatestObject(bucket, key)
 	if err != nil {
+		if h.openObject != nil && !errors.Is(err, errObjectNotFound) {
+			slog.Warn("dashboard: an object's data could not be read", "bucket", bucket, "key", key, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "the object's data is not available at the moment, try again")
+			return
+		}
 		writeError(w, http.StatusNotFound, "object not found")
 		return
 	}
@@ -607,9 +627,26 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		// In a cluster, place each file on the node that owns its key (by hash
 		// ring) so the data lands where an S3 GET will look for it. The owner
 		// stores it and records the metadata (which replicates via Raft).
-		if h.clusterOwner != nil {
-			if ownerAddr, remote := h.clusterOwner(bucket, key); remote {
-				written, ferr := h.forwardUpload(ownerAddr, bucket, key, ct, part)
+		// When one cannot be reached and nothing of the file was sent, the next
+		// one gets it. It is not stored on a node that is not to hold it, where
+		// the others would not look for it.
+		if h.clusterOwners != nil && r.Header.Get(forwardedByHeader) == "" {
+			sent := &countingReader{r: part}
+			var written int64
+			var ferr error
+			here := false
+			for _, addr := range h.clusterOwners(bucket, key) {
+				if here = addr == ""; here {
+					break
+				}
+				written, ferr = h.forwardUpload(r, addr, bucket, key, ct, sent)
+				var refused *ownerRefusal
+				if ferr == nil || sent.n > 0 || errors.As(ferr, &refused) {
+					break
+				}
+				slog.Warn("dashboard: the node a file belongs on cannot be reached", "bucket", bucket, "key", key, "error", ferr)
+			}
+			if !here {
 				part.Close()
 				if ferr != nil {
 					fail(key, ferr)
@@ -711,6 +748,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 					fail(key, err)
 					return false
 				}
+				h.fileWritten(bucket, key, versionID, etag)
 				meta := metadata.ObjectMeta{
 					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written,
 					LastModified: now, VersionID: versionID, IsLatest: true,
@@ -734,12 +772,14 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 			if !stored {
 				continue
 			}
+			h.copyToReplicas(bucket, key, versionID, etag, written)
 			// A null version from before versioning lived at the plain path;
 			// the new null version replaces it.
 			if versioning == "Suspended" && current != nil && current.VersionID == "" && !current.DeleteMarker {
 				if derr := h.engine.DeleteObject(bucket, key); derr != nil {
 					slog.Warn("could not remove the replaced pre-versioning copy", "bucket", bucket, "key", key, "error", derr)
 				}
+				h.reapElsewhere(bucket, key, "")
 			}
 			if h.onReplication != nil {
 				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, versionID)
@@ -757,6 +797,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 					fail(key, err)
 					return false
 				}
+				h.fileWritten(bucket, key, "", etag)
 				meta := metadata.ObjectMeta{
 					Bucket: bucket, Key: key, ContentType: ct, ETag: etag, Size: written, LastModified: now,
 				}
@@ -783,6 +824,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 			if !stored {
 				continue
 			}
+			h.copyToReplicas(bucket, key, "", etag, written)
 			if h.onReplication != nil {
 				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, "")
 			}
@@ -959,6 +1001,7 @@ func (h *APIHandler) proxyConsoleRequest(r *http.Request, method, bucket, sub, k
 	req.URL.Path = "/api/v1/buckets/" + bucket + "/" + sub + "/" + key
 	req.Host = r.Host
 	req.RemoteAddr = r.RemoteAddr
+	req.TLS = r.TLS // aws:SecureTransport
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		req.Header.Set("Authorization", auth)
 	} else if tok := r.URL.Query().Get("token"); tok != "" {

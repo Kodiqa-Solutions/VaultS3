@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -132,7 +133,11 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 		}
 	}
 
-	reader, size, err := h.copySourceData(r, meta, part)
+	rng := ""
+	if part {
+		rng = r.Header.Get("X-Amz-Copy-Source-Range")
+	}
+	reader, size, err := h.objectData(r.Context(), meta, rng)
 	if err != nil {
 		slog.Warn("the data of a copy source could not be read", "bucket", src.bucket, "key", src.key, "error", err)
 		if h.dataHolderFallback != nil {
@@ -171,11 +176,17 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 // reader and the size are those of the whole object.
 type FetchCopyFunc func(ctx context.Context, meta metadata.ObjectMeta, offset, length int64) (storage.ReadSeekCloser, int64, error)
 
-// copySourceData opens the data meta describes: this node's copy if it is that
+// OpenObjectData opens the stored data meta describes, here or on another node,
+// for the dashboard.
+func (h *Handler) OpenObjectData(ctx context.Context, meta metadata.ObjectMeta) (io.ReadCloser, int64, error) {
+	return h.objects.objectData(ctx, &meta, "")
+}
+
+// objectData opens the data meta describes: this node's copy if it is that
 // object's, else another node's. A copy is served by the node of its
 // destination, which may never have held the source, or still hold the object it
 // replaced: the copy failed, or stored the old bytes under the new checksums.
-func (h *ObjectHandler) copySourceData(r *http.Request, meta *metadata.ObjectMeta, part bool) (storage.ReadSeekCloser, int64, error) {
+func (h *ObjectHandler) objectData(ctx context.Context, meta *metadata.ObjectMeta, partRange string) (storage.ReadSeekCloser, int64, error) {
 	var unlock func()
 	if h.copies.Working() {
 		unlock = storage.LockObjectKeyShared(meta.Bucket, storage.VersionLockKey(meta.Key, meta.VersionID))
@@ -207,11 +218,11 @@ func (h *ObjectHandler) copySourceData(r *http.Request, meta *metadata.ObjectMet
 		_ = reader.Close()
 	}
 	offset, length := int64(0), int64(-1)
-	if start, end, ok := parseCopyRange(r.Header.Get("X-Amz-Copy-Source-Range")); part && ok && meta.SSECustomerKeyMD5 == "" && start < meta.Size {
+	if start, end, ok := parseCopyRange(partRange); ok && meta.SSECustomerKeyMD5 == "" && start < meta.Size {
 		// A part of a large object: not all of it for every part.
 		offset, length = start, min(end, meta.Size-1)-start+1
 	}
-	return h.fetchCopy(r.Context(), *meta, offset, length)
+	return h.fetchCopy(ctx, *meta, offset, length)
 }
 
 // errMarkerDataLost: a server before 5.0.19 kept content under a key ending in /

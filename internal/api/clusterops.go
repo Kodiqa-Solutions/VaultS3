@@ -1,10 +1,10 @@
 package api
 
 import (
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/cluster"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 	"io"
@@ -1024,9 +1024,4 @@ func (h *APIHandler) handleClusterRepairStatus(w http.ResponseWriter, _ *http.Re
 // refusal rather than a bypass, and the server will not start clustered without
 // one, so reaching this branch means a misconfiguration that has already been
 // reported loudly (security assessment finding 7).
-func clusterAuthOK(r *http.Request, secret string) bool {
-	if secret == "" {
-		return false
-	}
-	return hmac.Equal([]byte(r.Header.Get(clusterSecretHeader)), []byte(secret))
-}
+func clusterAuthOK(r *http.Request, secret string) bool { return cluster.FromPeer(r, secret) }

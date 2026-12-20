@@ -51,3 +51,56 @@ func TestForwardedRequestsCarryTheClientsTransport(t *testing.T) {
 		t.Errorf("forwarded header %q, want 1", out.Header.Get(ClientTLSHeader))
 	}
 }
+
+// A node adds the cluster secret to what it sends on for anybody. The next node
+// must not take that for a call of the node itself.
+func TestWhatWasSentOnIsNotACallOfANode(t *testing.T) {
+	const secret = "s"
+	own := httptest.NewRequest(http.MethodPost, "/cluster/x", nil)
+	own.Header.Set(clusterSecretHeader, secret)
+	if !FromPeer(own, secret) {
+		t.Error("a node's own call is refused")
+	}
+	for name, prepare := range map[string]func(*http.Request){
+		"sent on for a client": func(r *http.Request) { markForwardedClient(r, secret) },
+		"sent on, no address": func(r *http.Request) {
+			r.Header.Set(clusterSecretHeader, secret)
+			r.Header.Set("X-VaultS3-Proxy", "node-2")
+		},
+		"wrong secret": func(r *http.Request) { r.Header.Set(clusterSecretHeader, "x") },
+		"no secret":    func(*http.Request) {},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/cluster/x", nil)
+		prepare(r)
+		if FromPeer(r, secret) {
+			t.Errorf("%s: taken for a node's own call", name)
+		}
+	}
+	if FromPeer(httptest.NewRequest(http.MethodPost, "/cluster/x", nil), "") {
+		t.Error("a cluster without a secret trusts everybody")
+	}
+}
+
+// The client names the headers that tell a request sent on from a node's own in its
+// Connection header, and the proxy drops what is named there.
+func TestClientCannotDropTheMarksOfAForwardedRequest(t *testing.T) {
+	const secret = "s"
+	for _, named := range []string{"X-VaultS3-Proxy, X-VaultS3-Client-IP, X-VaultS3-Client-TLS", "x-vaults3-client-ip", "close, X-VaultS3-Proxy"} {
+		var own bool
+		var from string
+		next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			own = FromPeer(r, secret)
+			TrustForwardedClient(secret, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { from = r.RemoteAddr })).ServeHTTP(w, r)
+		}))
+		p := newTestProxy("n1", map[string]string{"n2": hostOf(t, next)}, NewHashRing(8), 1)
+		p.node.cfg.Secret = secret
+		r := httptest.NewRequest(http.MethodPost, "/cluster/x", nil)
+		r.RemoteAddr = "192.0.2.7:1234"
+		r.Header.Set("Connection", named)
+		p.ForwardRequest(httptest.NewRecorder(), r, "n2")
+		next.Close()
+		if own || from != "192.0.2.7:0" {
+			t.Errorf("Connection: %s: taken for a node's own call: %v, client address %q", named, own, from)
+		}
+	}
+}

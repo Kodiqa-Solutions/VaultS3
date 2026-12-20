@@ -2,8 +2,10 @@ package api
 
 import (
 	"crypto/hmac"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 )
 
 type settingsResponse struct {
@@ -127,41 +129,70 @@ func (h *APIHandler) handleChangeCredentials(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if len(req.NewSecretKey) < 8 {
+	if len(req.NewSecretKey) < minSecretKey {
 		writeError(w, http.StatusBadRequest, "secret key must be at least 8 characters")
 		return
 	}
 
-	// The whole change runs under the credential lock, so two changes cannot
-	// interleave and a login never sees half of one.
-	h.authMu.Lock()
-	defer h.authMu.Unlock()
-
-	// Verify current secret key
-	if !hmac.Equal([]byte(req.CurrentSecretKey), []byte(h.cfg.Auth.AdminSecretKey)) {
-		writeError(w, http.StatusForbidden, "current secret key is incorrect")
+	err := func() error {
+		// The whole change runs under the credential lock, so two changes cannot
+		// interleave and a login never sees half of one.
+		h.authMu.Lock()
+		defer h.authMu.Unlock()
+		if !hmac.Equal([]byte(req.CurrentSecretKey), []byte(h.cfg.Auth.AdminSecretKey)) {
+			return errWrongSecret
+		}
+		return h.setCredentials(req.NewAccessKey, req.NewSecretKey)
+	}()
+	if errors.Is(err, errWrongSecret) {
+		writeError(w, http.StatusForbidden, errWrongSecret.Error())
 		return
 	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save the new credentials, nothing was changed")
+		return
+	}
+	answer := map[string]string{"message": "credentials updated successfully"}
+	var warnings []string
+	if missed := h.sendCredentials(req.NewAccessKey, req.NewSecretKey); len(missed) > 0 {
+		warnings = append(warnings, "These nodes did not take the change and still accept the old credentials: "+strings.Join(missed, ", ")+". Change them there too.")
+	}
+	if h.clusterSecret != "" && (req.CurrentSecretKey == h.clusterSecret || req.NewSecretKey == h.clusterSecret) {
+		warnings = append(warnings, "The cluster secret is the same as "+map[bool]string{true: "this", false: "the old"}[req.NewSecretKey == h.clusterSecret]+
+			" secret key, and whoever knows it controls the nodes. Give the cluster a secret of its own.")
+	}
+	if len(warnings) > 0 {
+		answer["warning"] = strings.Join(warnings, " ")
+	}
+	writeJSON(w, http.StatusOK, answer)
+}
 
+var errWrongSecret = errors.New("current secret key is incorrect")
+
+// minSecretKey is the shortest admin secret key the dashboard accepts.
+const minSecretKey = 8
+
+// setCredentials makes this node use new admin credentials and ends its console
+// sessions. Call it with authMu held.
+func (h *APIHandler) setCredentials(accessKey, secretKey string) error {
 	// Persist first. A failed write used to be ignored and the change reported
 	// as done, so the old password came back on the next restart while the
 	// operator believed it was gone. Nothing in memory changes until the new
 	// pair is on disk.
 	if h.store != nil {
-		if err := h.store.SetAdminCredentials(req.NewAccessKey, req.NewSecretKey); err != nil {
+		if err := h.store.SetAdminCredentials(accessKey, secretKey); err != nil {
 			slog.Error("could not persist the new admin credentials", "error", err)
-			writeError(w, http.StatusInternalServerError, "could not save the new credentials, nothing was changed")
-			return
+			return err
 		}
 	}
 
 	// Update in-memory config
-	h.cfg.Auth.AdminAccessKey = req.NewAccessKey
-	h.cfg.Auth.AdminSecretKey = req.NewSecretKey
+	h.cfg.Auth.AdminAccessKey = accessKey
+	h.cfg.Auth.AdminSecretKey = secretKey
 
 	// Update S3 authenticator so SigV4 auth uses new credentials
 	if h.s3Auth != nil {
-		h.s3Auth.UpdateAdminCredentials(req.NewAccessKey, req.NewSecretKey)
+		h.s3Auth.UpdateAdminCredentials(accessKey, secretKey)
 	}
 
 	// Rotate the console signing key so sessions issued under the old password
@@ -178,6 +209,6 @@ func (h *APIHandler) handleChangeCredentials(w http.ResponseWriter, r *http.Requ
 	} else {
 		slog.Error("could not rotate the console signing key", "error", err)
 	}
-
-	writeJSON(w, http.StatusOK, map[string]string{"message": "credentials updated successfully"})
+	h.peerSessions.clear()
+	return nil
 }

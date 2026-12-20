@@ -3,7 +3,6 @@ package cluster
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,7 +79,7 @@ func (r *ShardRouter) authorize(req *http.Request) bool {
 	if r.secret == "" {
 		return false
 	}
-	return hmac.Equal([]byte(req.Header.Get(clusterSecretHeader)), []byte(r.secret))
+	return FromPeer(req, r.secret)
 }
 
 func (r *ShardRouter) setAuth(req *http.Request) {
