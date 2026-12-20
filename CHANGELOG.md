@@ -6,6 +6,23 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.20] - 2026-12-20
+### Security
+- **In the dashboard, an explicit `Deny` is final again when an external
+  authorization service decides** (`external_auth` with `authoritative: true`).
+  The service was asked even when an IAM policy or the bucket policy denied the
+  request, and its answer reopened what the policy had closed: a signed-in
+  non-admin user could download, upload and delete such objects. Policies that
+  cannot be read are refused as well. The S3 API was not affected, nor were
+  servers without this setting, which is off by default. Present since 4.4.69.
+  Reported by @draarivpatel-ui (GHSA-wp9p-qv7c-7763).
+- In the dashboard, a `Deny` in a bucket policy now also covers an object whose name
+  is exactly `*`.
+
+### Fixed
+- Dashboard users whose policy limits listing to a folder (`s3:prefix`) can open that
+  folder. They were refused, although the same listing over S3 worked.
+
 ## [5.0.19] - 2026-12-20
 ### Security
 - **In a bucket with versioning suspended, writing or deleting the folder marker

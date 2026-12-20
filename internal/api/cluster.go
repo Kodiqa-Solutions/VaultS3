@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -15,12 +16,12 @@ import (
 // ring), so dashboard-uploaded object data lands on the same node an S3 GET will
 // proxy to. The owner stores it locally and records its metadata (which then
 // replicates via Raft). Authenticated with an internally-minted admin token.
-func (h *APIHandler) forwardUpload(ownerAddr, bucket, prefix, filename, contentType string, body io.Reader) (int64, error) {
+func (h *APIHandler) forwardUpload(ownerAddr, bucket, key, contentType string, body io.Reader) (int64, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	go func() {
 		hdr := make(textproto.MIMEHeader)
-		hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, filename))
+		hdr.Set("Content-Disposition", `form-data; name="file"; filename="`+headerSafe(key)+`"`)
 		if contentType != "" {
 			hdr.Set("Content-Type", contentType)
 		}
@@ -45,9 +46,10 @@ func (h *APIHandler) forwardUpload(ownerAddr, bucket, prefix, filename, contentT
 		scheme = "https"
 	}
 	u := fmt.Sprintf("%s://%s/api/v1/buckets/%s/upload", scheme, ownerAddr, url.PathEscape(bucket))
-	if prefix != "" {
-		u += "?prefix=" + url.QueryEscape(prefix)
-	}
+	// The key this node authorized, as it is. Sent only as a file name it was
+	// quoted, and the owner read a tab in it as a folder: secret<tab>a.txt was
+	// stored as secret/ta.txt, where the user may not write.
+	u += "?key=" + url.QueryEscape(key)
 	req, err := http.NewRequest(http.MethodPost, u, pr)
 	if err != nil {
 		return 0, err
@@ -79,6 +81,24 @@ func (h *APIHandler) forwardUpload(ownerAddr, bucket, prefix, filename, contentT
 		return res[0].Size, nil
 	}
 	return 0, nil
+}
+
+// headerSafe writes a file name for a quoted header parameter. An owner that
+// runs an older version takes the key from it.
+func headerSafe(name string) string {
+	var b strings.Builder
+	for _, c := range []byte(name) {
+		switch {
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "%%%02X", c)
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // ownerRefusal is a forwarded upload the owner node refused with 403, so the

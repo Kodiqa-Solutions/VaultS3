@@ -38,6 +38,11 @@ type consoleAction struct {
 	key    string
 	// adminOnly is a route no IAM grant opens to a non-admin session.
 	adminOnly bool
+	// anyKey is the gate of a route that checks every key on its own: key is
+	// then "*", which no object stands for.
+	anyKey bool
+	// listsPrefix is a listing that shows only what is under ?prefix=.
+	listsPrefix bool
 }
 
 // resource renders the ARN the IAM evaluator matches against.
@@ -80,7 +85,7 @@ func consoleActionFor(method, rest string) (consoleAction, bool) {
 	switch sub {
 	case "objects":
 		if key == "" {
-			return consoleAction{action: "s3:ListBucket", bucket: bucket}, true
+			return consoleAction{action: "s3:ListBucket", bucket: bucket, listsPrefix: true}, true
 		}
 		if method == http.MethodDelete {
 			return consoleAction{action: "s3:DeleteObject", bucket: bucket, key: key}, true
@@ -88,17 +93,17 @@ func consoleActionFor(method, rest string) (consoleAction, bool) {
 		return consoleAction{action: "s3:GetObject", bucket: bucket, key: key}, true
 	case "search":
 		// Filtering a folder reveals the same key names a listing does.
-		return consoleAction{action: "s3:ListBucket", bucket: bucket}, true
+		return consoleAction{action: "s3:ListBucket", bucket: bucket, listsPrefix: true}, true
 	case "download":
 		return consoleAction{action: "s3:GetObject", bucket: bucket, key: key}, true
 	case "download-zip":
 		// The zip streams many objects; the individual keys come from the query
 		// string, so gate it at the bucket and let the handler read what it lists.
-		return consoleAction{action: "s3:GetObject", bucket: bucket, key: "*"}, true
+		return consoleAction{action: "s3:GetObject", bucket: bucket, key: "*", anyKey: true}, true
 	case "upload":
-		return consoleAction{action: "s3:PutObject", bucket: bucket, key: "*"}, true
+		return consoleAction{action: "s3:PutObject", bucket: bucket, key: "*", anyKey: true}, true
 	case "bulk-delete":
-		return consoleAction{action: "s3:DeleteObject", bucket: bucket, key: "*"}, true
+		return consoleAction{action: "s3:DeleteObject", bucket: bucket, key: "*", anyKey: true}, true
 	case "versioning":
 		if method == http.MethodGet {
 			return consoleAction{action: "s3:GetBucketVersioning", bucket: bucket}, true
@@ -165,7 +170,19 @@ func (h *APIHandler) authorizeConsoleAction(r *http.Request, user string, act co
 	if act.adminOnly {
 		return fmt.Errorf("access denied: %s is for the admin only", act.action)
 	}
-	allowed := h.allowsConsoleCtx(user, act, consoleConditionContext(r, user))
+	ctx := consoleConditionContext(r, user)
+	if q := r.URL.Query(); act.listsPrefix && q.Has("prefix") {
+		ctx["s3:prefix"] = q.Get("prefix") // a user kept to a folder lists only that
+	}
+	allowed, final := h.evaluateConsole(user, act, ctx)
+	// As on the S3 path: a Deny the operator wrote is final, and so are policies
+	// that cannot be read. It is not put to the external authorizer, which in
+	// authoritative mode reopened here what a policy had closed. Not decided for
+	// "any key": a Deny on everything but one folder covers that, and the keys
+	// in the folder are still allowed. Each key is checked when it is known.
+	if final && !act.anyKey {
+		return fmt.Errorf("access denied: %s on %s", act.action, act.resource())
+	}
 	ext := h.s3Auth.ExternalAuth()
 	if ext == nil {
 		if allowed {
@@ -209,6 +226,9 @@ func consoleConditionContext(r *http.Request, user string) map[string]string {
 	}
 	if ua := r.UserAgent(); ua != "" {
 		ctx["aws:UserAgent"] = ua
+	}
+	if ref := r.Referer(); ref != "" {
+		ctx["aws:Referer"] = ref
 	}
 	return ctx
 }
@@ -262,12 +282,19 @@ func (h *APIHandler) allowsConsole(user string, act consoleAction) bool {
 // applies, and a policy lookup that fails is denied too: a store error must not
 // widen access.
 func (h *APIHandler) allowsConsoleCtx(user string, act consoleAction, ctx map[string]string) bool {
+	allowed, _ := h.evaluateConsole(user, act, ctx)
+	return allowed
+}
+
+// evaluateConsole is allowsConsoleCtx plus whether a refusal is final: a policy
+// says Deny, or the policies could not be read, as opposed to nothing allowing it.
+func (h *APIHandler) evaluateConsole(user string, act consoleAction, ctx map[string]string) (allowed, final bool) {
 	if h.store == nil {
-		return false
+		return false, true
 	}
 	policies, err := h.store.GetUserPolicies(user)
 	if err != nil {
-		return false
+		return false, true
 	}
 	converted := make([]iam.Policy, 0, len(policies))
 	for _, p := range policies {
@@ -275,14 +302,14 @@ func (h *APIHandler) allowsConsoleCtx(user string, act consoleAction, ctx map[st
 		if err := json.Unmarshal([]byte(p.Document), &pol); err != nil {
 			// An unreadable policy is not an absent one. Refuse rather than
 			// evaluate a partial policy set.
-			return false
+			return false, true
 		}
 		converted = append(converted, pol)
 	}
-	if act.bucket != "" && act.key != "*" && h.store.BucketPolicyDenies(act.bucket, act.key, act.action, user, ctx) {
-		return false
+	if act.bucket != "" && !act.anyKey && h.store.BucketPolicyDenies(act.bucket, act.key, act.action, user, ctx) {
+		return false, true
 	}
-	return iam.EvaluateWithContext(converted, act.action, act.resource(), ctx)
+	return iam.EvaluateDetailed(converted, act.action, act.resource(), ctx)
 }
 
 // visibleBucketSet is visibleBuckets over the whole bucket list, as a set, for

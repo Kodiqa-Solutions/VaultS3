@@ -64,6 +64,16 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.20
+
+Nothing to migrate, and rolling back to 5.0.19 is safe.
+
+Only for servers with `external_auth` and `authoritative: true`: a `Deny` in an IAM
+policy or bucket policy now also applies in the dashboard, where the external
+service could overrule it. If dashboard users lose access they should have, look for
+a `Deny` that covers them. Their S3 requests were already refused. On a cluster,
+upgrade every node: one that still runs an older version keeps the gap.
+
 ## Upgrading to 5.0.19
 
 Nothing to migrate, and rolling back to 5.0.18 is safe. In a bucket with

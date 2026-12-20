@@ -575,6 +575,9 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		}
 
 		key := prefix + filename
+		if exact := r.URL.Query().Get("key"); exact != "" && user == "admin" {
+			key = exact // forwarded by the node that authorized it (forwardUpload)
+		}
 		if err := validateObjectKey(key); err != nil {
 			part.Close()
 			continue
@@ -606,7 +609,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		// stores it and records the metadata (which replicates via Raft).
 		if h.clusterOwner != nil {
 			if ownerAddr, remote := h.clusterOwner(bucket, key); remote {
-				written, ferr := h.forwardUpload(ownerAddr, bucket, prefix, filename, ct, part)
+				written, ferr := h.forwardUpload(ownerAddr, bucket, key, ct, part)
 				part.Close()
 				if ferr != nil {
 					fail(key, ferr)

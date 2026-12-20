@@ -319,8 +319,8 @@ unauthorized probes do not become traffic on your authorization service.
 
 **Authoritative (`authoritative: true`).** An allow from the webhook grants
 access no IAM policy allows, for operators whose entitlements genuinely live
-elsewhere. An explicit `Deny` in an IAM policy still refuses, in both modes, and
-is never put to the webhook at all.
+elsewhere. An explicit `Deny` in an IAM policy or bucket policy still refuses, in
+both modes, and is never put to the webhook at all.
 
 ### What it does not cover
 
