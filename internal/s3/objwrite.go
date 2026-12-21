@@ -115,7 +115,7 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 			return metadata.ObjectMeta{}, re
 		}
 	}
-	versioning, _ := h.store.GetBucketVersioning(o.bucket)
+	versioning, verr := h.store.GetBucketVersioning(o.bucket)
 	versioned := versioning == "Enabled" || versioning == "Suspended"
 	if o.ssec != nil && versioned {
 		return metadata.ObjectMeta{}, &reqError{"NotImplemented", "SSE-C is not yet supported on versioned buckets", http.StatusNotImplemented}
@@ -162,7 +162,31 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 	// object, or changes its lock or tags.
 	var commit storage.CommitHold
 	defer commit.Release()
-	finalCheck := storage.Patiently(mayWrite, func(err error) bool {
+	finalCheck := storage.Patiently(func() error {
+		// Where the data goes and the shape of its record follow the versioning
+		// read when the write began. Turned on since, by a delete or another
+		// upload meanwhile, a record with no version id replaced the latest
+		// pointer: the delete marker or newer version was hidden, and the null
+		// version adopted from the old object was given this write's bytes.
+		// Read again here, under the commit lock and after mayWrite has caught
+		// up with the cluster, a change refuses the write before anything is
+		// replaced; one after it finds this object recorded, as one from before
+		// the change.
+		if err := mayWrite(); err != nil {
+			return err
+		}
+		now, err := h.store.GetBucketVersioning(o.bucket)
+		if errors.Is(err, metadata.ErrShardUnavailable) {
+			return &reqError{"ServiceUnavailable", "The bucket's settings could not be read, please retry", http.StatusServiceUnavailable}
+		}
+		if err == nil && now != versioning {
+			if verr != nil {
+				return &reqError{"OperationAborted", "The bucket's versioning could not be read when the upload began, please retry", http.StatusConflict}
+			}
+			return &reqError{"OperationAborted", "The bucket's versioning changed during the upload, please retry", http.StatusConflict}
+		}
+		return nil
+	}, func(err error) bool {
 		var re *reqError
 		return errors.As(err, &re) && re.status == http.StatusServiceUnavailable
 	})

@@ -82,6 +82,16 @@ func (h *APIHandler) handleBucketEncryption(w http.ResponseWriter, r *http.Reque
 // bucketLockReason says why object lock forbids destroying the bucket's data
 // (an object or version under legal hold or unexpired retention), or "".
 func (h *APIHandler) bucketLockReason(bucket string) (string, error) {
+	// The lists below read this node's copy. On a follower that is behind, a
+	// legal hold or retention set a moment earlier through another node was
+	// not in it yet, and the shred destroyed the held object. Catching up
+	// first costs one round trip to the leader per shred, a rare admin action.
+	// With sharded metadata the lists are answered by the shard's leader.
+	if b, ok := h.store.(interface{ ReadBarrier() error }); ok {
+		if err := b.ReadBarrier(); err != nil {
+			return "", err
+		}
+	}
 	after := ""
 	for {
 		objs, more, err := h.store.ListLatestObjects(bucket, "", after, 1000)

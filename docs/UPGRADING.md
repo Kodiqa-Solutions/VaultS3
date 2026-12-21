@@ -64,6 +64,16 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.23
+
+Nothing to migrate, and rolling back to 5.0.22 is safe.
+
+An upload that is running while the bucket's versioning is changed is refused with
+`409 OperationAborted`; send it again. With erasure coding, the ETag of a large object
+now has quotes, as S3 requires: a sync tool that compared ETags as plain strings may
+copy such objects once more. During a rolling upgrade, nodes still on 5.0.22 send it
+without quotes.
+
 ## Upgrading to 5.0.22
 
 Nothing to migrate, and rolling back to 5.0.21 is safe.

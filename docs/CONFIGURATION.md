@@ -214,7 +214,7 @@ This enables `bucket-name.s3.example.com/key` in addition to the default `s3.exa
 free on every disk the server writes to (`data_dir`, `metadata_dir`, and when
 in use the Raft log, the cold tier and the erasure disks). Below it, new object
 data is refused with `507 Insufficient Storage`: uploads, copies, multipart
-uploads, dashboard uploads and rollbacks, batch jobs, migrations and copies from
+uploads, dashboard uploads and rollbacks, migrations and copies from
 other cluster nodes. Reads, deletes and settings go on, so a full disk can always
 be emptied: delete objects, release a legal hold or retention, or add a lifecycle
 rule that expires them. Without the reserve, a completely full metadata disk

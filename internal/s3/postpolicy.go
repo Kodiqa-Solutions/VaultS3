@@ -734,7 +734,7 @@ func (h *ObjectHandler) storePolicyUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	w.Header().Set("ETag", meta.ETag)
+	w.Header().Set("ETag", metadata.QuoteETag(meta.ETag))
 	if meta.VersionID != "" {
 		w.Header().Set("X-Amz-Version-Id", meta.VersionID)
 	}
@@ -746,7 +746,7 @@ func (h *ObjectHandler) storePolicyUpload(w http.ResponseWriter, r *http.Request
 		q := u.Query()
 		q.Set("bucket", bucket)
 		q.Set("key", up.key)
-		q.Set("etag", meta.ETag)
+		q.Set("etag", metadata.QuoteETag(meta.ETag))
 		u.RawQuery = q.Encode()
 		http.Redirect(w, r, u.String(), http.StatusSeeOther)
 		return
@@ -764,5 +764,5 @@ func (h *ObjectHandler) storePolicyUpload(w http.ResponseWriter, r *http.Request
 		Bucket   string   `xml:"Bucket"`
 		Key      string   `xml:"Key"`
 		ETag     string   `xml:"ETag"`
-	}{Location: location, Bucket: bucket, Key: up.key, ETag: meta.ETag})
+	}{Location: location, Bucket: bucket, Key: up.key, ETag: metadata.QuoteETag(meta.ETag)})
 }

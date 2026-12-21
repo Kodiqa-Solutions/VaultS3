@@ -34,7 +34,6 @@ VaultS3/
 │   ├── fuse/                  — FUSE filesystem mount (go-fuse/v2)
 │   ├── middleware/             — HTTP middleware (request ID, panic recovery, latency, security headers, PROXY protocol)
 │   ├── api/                   — Dashboard REST API (JWT auth, IAM, STS, audit, events, logs, trace, diagnostics, heal, speedtest)
-│   ├── batch/                 — Batch operations processor (code exists but is not wired in, not available yet)
 │   ├── inventory/             — S3 Inventory report generator (code exists but is not wired in, not available yet)
 │   └── dashboard/             — Embedded React SPA
 ├── web/                       — React dashboard source (Vite + Tailwind)

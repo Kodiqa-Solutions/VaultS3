@@ -216,14 +216,14 @@ func (h *ObjectHandler) UploadPart(w http.ResponseWriter, r *http.Request, bucke
 	// failed with InvalidPart for a part the client had been told was stored.
 	if err := h.multipartStore().PutPart(uploadID, metadata.PartInfo{
 		PartNumber: partNum,
-		ETag:       etag,
+		ETag:       metadata.QuoteETag(etag),
 		Size:       written,
 	}); err != nil {
 		metaWriteFailed(w, err, "PutPart", bucket, key)
 		return
 	}
 
-	w.Header().Set("ETag", etag)
+	w.Header().Set("ETag", metadata.QuoteETag(etag))
 	setChecksumHeaders(w, &metadata.ObjectMeta{ChecksumSHA256: digests.sums.SHA256, ChecksumCRC32: digests.sums.CRC32,
 		ChecksumCRC32C: digests.sums.CRC32C, ChecksumSHA1: digests.sums.SHA1, ChecksumCRC64NVME: digests.sums.CRC64NVME})
 	// No x-amz-server-side-encryption here: a part is stored as sent until
@@ -592,7 +592,7 @@ func (h *ObjectHandler) CompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		Location: objectLocation(bucket, key),
 		Bucket:   bucket,
 		Key:      key,
-		ETag:     meta.ETag,
+		ETag:     metadata.QuoteETag(meta.ETag),
 	})
 	h.notifyCreated("s3:ObjectCreated:CompleteMultipartUpload", meta)
 }
@@ -697,7 +697,7 @@ func (h *ObjectHandler) UploadPartCopy(w http.ResponseWriter, r *http.Request, b
 
 	if err := h.multipartStore().PutPart(uploadID, metadata.PartInfo{
 		PartNumber: partNum,
-		ETag:       etag,
+		ETag:       metadata.QuoteETag(etag),
 		Size:       written,
 	}); err != nil {
 		metaWriteFailed(w, err, "PutPart", bucket, key)
@@ -718,7 +718,7 @@ func (h *ObjectHandler) UploadPartCopy(w http.ResponseWriter, r *http.Request, b
 	// No x-amz-server-side-encryption, as for UploadPart: the part is not
 	// encrypted until the upload completes.
 	writeXML(w, http.StatusOK, copyPartResult{
-		ETag:         etag,
+		ETag:         metadata.QuoteETag(etag),
 		LastModified: now.Format(time.RFC3339),
 	})
 }
@@ -828,7 +828,7 @@ func (h *ObjectHandler) ListParts(w http.ResponseWriter, r *http.Request, bucket
 		resp.Parts = append(resp.Parts, xmlPart{
 			PartNumber:   p.PartNumber,
 			Size:         p.Size,
-			ETag:         p.ETag,
+			ETag:         metadata.QuoteETag(p.ETag),
 			LastModified: now,
 		})
 	}

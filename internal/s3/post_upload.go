@@ -105,7 +105,7 @@ func (h *ObjectHandler) PostUpload(w http.ResponseWriter, r *http.Request, bucke
 
 	// The engine's ETag is already quoted. Quoting it again sent the client
 	// ""<md5>"", which no SDK recognises as the ETag of what it uploaded.
-	w.Header().Set("ETag", meta.ETag)
+	w.Header().Set("ETag", metadata.QuoteETag(meta.ETag))
 	if meta.VersionID != "" {
 		w.Header().Set("X-Amz-Version-Id", meta.VersionID)
 	}

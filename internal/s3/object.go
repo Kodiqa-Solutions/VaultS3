@@ -637,7 +637,7 @@ func (h *ObjectHandler) PutObject(w http.ResponseWriter, r *http.Request, bucket
 		return
 	}
 
-	w.Header().Set("ETag", meta.ETag)
+	w.Header().Set("ETag", metadata.QuoteETag(meta.ETag))
 	if meta.VersionID != "" {
 		w.Header().Set("X-Amz-Version-Id", meta.VersionID)
 	}
@@ -913,7 +913,7 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 	isPartial := rangeKind == rangeSatisfiable || r.URL.Query().Get("partNumber") != ""
 	if meta != nil {
 		w.Header().Set("Content-Type", meta.ContentType)
-		w.Header().Set("ETag", meta.ETag)
+		w.Header().Set("ETag", metadata.QuoteETag(meta.ETag))
 		w.Header().Set("Last-Modified", time.Unix(meta.LastModified, 0).UTC().Format(http.TimeFormat))
 		setHTTPMetadataHeaders(w, meta)
 		setUserMetadataHeaders(w, meta)
@@ -1598,7 +1598,7 @@ func (h *ObjectHandler) HeadObject(w http.ResponseWriter, r *http.Request, bucke
 	}
 
 	w.Header().Set("Content-Type", meta.ContentType)
-	w.Header().Set("ETag", meta.ETag)
+	w.Header().Set("ETag", metadata.QuoteETag(meta.ETag))
 	w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
 	w.Header().Set("Last-Modified", time.Unix(meta.LastModified, 0).UTC().Format(http.TimeFormat))
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -1741,7 +1741,7 @@ func (h *ObjectHandler) CopyObject(w http.ResponseWriter, r *http.Request, bucke
 		h.setSSEHeader(w, bucket)
 	}
 	writeXML(w, http.StatusOK, copyResult{
-		ETag:         written.ETag,
+		ETag:         metadata.QuoteETag(written.ETag),
 		LastModified: time.Unix(written.LastModified, 0).UTC().Format(time.RFC3339),
 	})
 	h.notifyCreated("s3:ObjectCreated:Copy", written)
@@ -2272,7 +2272,7 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 				VersionId:    v.VersionID,
 				IsLatest:     v.IsLatest,
 				LastModified: time.Unix(v.LastModified, 0).UTC().Format(time.RFC3339),
-				ETag:         v.ETag,
+				ETag:         metadata.QuoteETag(v.ETag),
 				Size:         v.Size,
 				StorageClass: "STANDARD",
 			})
@@ -2394,7 +2394,7 @@ func (h *ObjectHandler) ListObjects(w http.ResponseWriter, r *http.Request, buck
 		resp.Contents = append(resp.Contents, xmlContent{
 			Key:          m.Key,
 			LastModified: time.Unix(m.LastModified, 0).UTC().Format(time.RFC3339),
-			ETag:         m.ETag,
+			ETag:         metadata.QuoteETag(m.ETag),
 			Size:         m.Size,
 			StorageClass: "STANDARD",
 		})
@@ -2491,7 +2491,7 @@ func (h *ObjectHandler) ListObjectsV1(w http.ResponseWriter, r *http.Request, bu
 				resp.Contents = append(resp.Contents, xmlContent{
 					Key:          obj.Key,
 					LastModified: time.Unix(obj.LastModified, 0).UTC().Format(time.RFC3339),
-					ETag:         obj.ETag,
+					ETag:         metadata.QuoteETag(obj.ETag),
 					Size:         obj.Size,
 					StorageClass: "STANDARD",
 				})
@@ -2502,7 +2502,7 @@ func (h *ObjectHandler) ListObjectsV1(w http.ResponseWriter, r *http.Request, bu
 			resp.Contents = append(resp.Contents, xmlContent{
 				Key:          obj.Key,
 				LastModified: time.Unix(obj.LastModified, 0).UTC().Format(time.RFC3339),
-				ETag:         obj.ETag,
+				ETag:         metadata.QuoteETag(obj.ETag),
 				Size:         obj.Size,
 				StorageClass: "STANDARD",
 			})
@@ -2561,7 +2561,7 @@ func (h *ObjectHandler) GetObjectAttributes(w http.ResponseWriter, r *http.Reque
 	}
 
 	resp := xmlObjectAttributes{
-		ETag:         meta.ETag,
+		ETag:         metadata.QuoteETag(meta.ETag),
 		ObjectSize:   meta.Size,
 		StorageClass: "STANDARD",
 	}

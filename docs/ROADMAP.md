@@ -151,7 +151,6 @@ Planned for the next releases, most of it lifting limits 5.0.11 had to put in pl
 - [x] Health diagnostics (/api/v1/diagnostics)
 - [x] Manual heal API (POST /api/v1/heal)
 - [x] Speedtest (POST /api/v1/speedtest)
-- [ ] Batch operations processor (bulk delete/copy): code exists, no API route
 - [x] PROXY protocol v1 support
 - [ ] Auto-TLS (Let's Encrypt + self-signed fallback): code exists, no configuration reads it
 - [x] Inter-node network separation

@@ -52,7 +52,7 @@ func checkGetPreconditions(w http.ResponseWriter, r *http.Request, meta *metadat
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		// If-None-Match: 304 if ETag matches
 		if etagMatch(inm, etag) {
-			w.Header().Set("ETag", etag)
+			w.Header().Set("ETag", metadata.QuoteETag(etag))
 			w.WriteHeader(http.StatusNotModified)
 			return true
 		}
@@ -60,7 +60,7 @@ func checkGetPreconditions(w http.ResponseWriter, r *http.Request, meta *metadat
 		// If-Modified-Since: 304 if not modified
 		if t, err := http.ParseTime(ims); err == nil {
 			if !lastMod.After(t) {
-				w.Header().Set("ETag", etag)
+				w.Header().Set("ETag", metadata.QuoteETag(etag))
 				w.WriteHeader(http.StatusNotModified)
 				return true
 			}

@@ -240,13 +240,6 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			slog.Error("lambda output key refused", "trigger_id", job.trigger.ID, "key", outputKey, "reason", msg)
 			return
 		}
-		// The output is written as a plain object, so it is not written into
-		// a bucket with versioning (that would corrupt its history) or over
-		// a locked object.
-		if v, _ := m.store.GetBucketVersioning(job.trigger.OutputBucket); v != "" {
-			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
-			return
-		}
 		sendCopies := func() {}
 		defer func() { sendCopies() }() // once the locks are released
 		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
@@ -259,6 +252,16 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 		if err == nil && cur != nil &&
 			(cur.LegalHold || (cur.RetentionMode != "" && cur.RetentionUntil > 0 && time.Now().UTC().Unix() < cur.RetentionUntil)) {
 			slog.Error("lambda output not stored: the output key is locked", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey)
+			return
+		}
+		// The output is written as a plain object, so it is not written into
+		// a bucket with versioning (that would corrupt its history) or over
+		// a locked object. Asked under the commit lock, after the read above has
+		// caught up with the cluster: versioning turned on
+		// just before, with a delete marker or a version written meanwhile, had
+		// the plain record replace the latest pointer.
+		if v, _ := m.store.GetBucketVersioning(job.trigger.OutputBucket); v != "" {
+			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
 			return
 		}
 

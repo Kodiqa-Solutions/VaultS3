@@ -691,11 +691,28 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		// the key's commit lock, held until the record is written.
 		var commit storage.CommitHold
 		mayReplace := storage.Patiently(func() error {
+			// The data's place and its record's shape follow the versioning read
+			// when the upload began. Turned on since, by a delete or another
+			// upload meanwhile, a record with no version id replaced the latest
+			// pointer and the adopted null version was given these bytes. Under
+			// the commit lock, read after replacedByUpload has caught up with the
+			// cluster, a change refuses the upload before anything is replaced;
+			// one after it finds this object recorded.
 			_, reason, err := h.replacedByUpload(bucket, key, versioning)
 			if err == nil && reason != "" {
 				err = errors.New("AccessDenied: " + reason)
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			now, err := h.store.GetBucketVersioning(bucket)
+			if errors.Is(err, metadata.ErrShardUnavailable) {
+				return err
+			}
+			if err == nil && now != versioning {
+				return errors.New("the bucket's versioning changed during the upload, please retry")
+			}
+			return nil
 		}, func(err error) bool { return errors.Is(err, metadata.ErrShardUnavailable) })
 		checked := storage.NewBodyCheck(body, -1, func() error {
 			commit.Take(bucket, key)

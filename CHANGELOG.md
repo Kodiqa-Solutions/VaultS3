@@ -6,6 +6,30 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.23] - 2026-12-21
+### Fixed
+- **Turning versioning on while an upload was running could destroy the previous
+  object.** When a delete or another upload of the key landed before the first upload
+  ended, the first one's bytes replaced the old object's, which had just been kept as
+  the `null` version, and the delete marker or newer version was hidden. An upload
+  during which the bucket's versioning changed is now refused with
+  `409 OperationAborted` and can be sent again; nothing is replaced.
+  The dashboard upload and lambda output had the same flaw.
+- **On a cluster, deleting a bucket through a node that was behind could drop objects
+  just written through another node.** The node found the bucket empty in its own copy,
+  and the delete removed every record in the bucket on all nodes. It now catches up
+  with the cluster first, and refuses the delete when it cannot.
+- On a cluster, a dashboard crypto-shred on a node that was behind could miss a legal
+  hold or retention set a moment earlier through another node, and destroy the held
+  objects with the bucket key. It now catches up first.
+- With erasure coding, objects of one block or more had an ETag without the quotes S3
+  puts around it, in every answer and listing. Objects already stored are answered with
+  quotes too.
+
+### Removed
+- An unused internal batch job package. It was never reachable, and it deleted and
+  copied objects without object lock, versioning or metadata.
+
 ## [5.0.22] - 2026-12-20
 ### Fixed
 - **A client that stopped reading its download no longer holds the server.** It kept
