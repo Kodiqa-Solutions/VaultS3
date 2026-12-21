@@ -6,6 +6,22 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.22] - 2026-12-20
+### Fixed
+- **A client that stopped reading its download no longer holds the server.** It kept
+  its connection and the open file for as long as it liked, and made every restart
+  take the whole shutdown timeout, 30 seconds by default. A shutdown now waits only
+  half that time for a client that takes nothing, and in normal operation the
+  connection is closed after `server.send_timeout_secs`, 6 hours by default. The time
+  starts again with every piece sent, so slow downloads and live streams are not cut
+  off.
+- **On a cluster, migrated objects, lambda output, quarantined objects and versions
+  from another site are copied to the other nodes at once**, like an S3 upload. They
+  were on one node only until the replica repair ran, every 10 minutes by default. An
+  object with one copy is sent to the node that is to hold it.
+- On a cluster, a copy to a node that is frozen is given up after 2 minutes without
+  progress. It waited for ever.
+
 ## [5.0.21] - 2026-12-20
 ### Security
 - **On a cluster, a new admin password holds on every node.** It was changed only on

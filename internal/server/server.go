@@ -75,6 +75,9 @@ var reapClient = cluster.InterNodeClient(10 * time.Second)
 
 var replClient = cluster.InterNodeClient(0)
 
+// replicaPatience is how long a node may take to accept more of a copy.
+const replicaPatience = 2 * time.Minute
+
 // clusterControllerAdapter adapts *cluster.Node to api.ClusterController so the
 // admin API can drive membership without importing internal/cluster's raft types.
 type clusterControllerAdapter struct {
@@ -194,7 +197,8 @@ type Server struct {
 	// reapElsewhere drops an object's data on the OTHER nodes; nil single-node.
 	// Held here so background sweeps (lifecycle expiry) reclaim cluster-wide too,
 	// not just the request-path deletes (issue #47).
-	reapElsewhere func(bucket, key, versionID string)
+	reapElsewhere      func(bucket, key, versionID string)
+	migrationPlacement storage.Placement
 }
 
 func New(cfg *config.Config) (*Server, error) {
@@ -208,6 +212,7 @@ func New(cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("init storage: %w", err)
 	}
 	setIdleTimeout(cfg.Server)
+	setSendTimeout(cfg.Server)
 	// Archives staged by a run that was stopped mid-upload are never used.
 	if err := s3.ClearSnowballStaging(cfg.Storage.DataDir); err != nil {
 		slog.Warn("could not clear staged Snowball archives", "error", err)
@@ -725,6 +730,8 @@ func New(cfg *config.Config) (*Server, error) {
 	// or the copies on the other nodes are stranded with no way to reach them
 	// (issue #47).
 	var reapOne func(bucket, key, versionID string)
+	// For writers other than the S3 handler.
+	var placement, pulledPlacement, migrationPlacement storage.Placement
 	if clusterProxy != nil {
 		reapSecret := cfg.Cluster.Secret
 		reapSelf := cfg.Cluster.NodeID
@@ -832,21 +839,20 @@ func New(cfg *config.Config) (*Server, error) {
 			repScheme := reapScheme
 			localEngine := engine
 			ring := clusterProxy.Ring()
-			s3h.SetPlacementReplicator(func(bucket, key, versionID, etag string, size int64) {
-				repCount := replicasFor(bucket)
-				if repCount <= 1 {
-					return // this bucket keeps a single copy
-				}
+			send := func(bucket, key, versionID, etag string, size int64, bulk *bulkCopies) {
+				// With one copy there is something to send as well, when the
+				// object was written on a node that is not to hold it.
+				repCount := max(replicasFor(bucket), 1)
 				addrs := clusterProxy.NodeAddrs()
 				for _, id := range ring.GetNodes(bucket, key, repCount) {
 					if id == repSelf {
 						continue
 					}
 					addr := addrs[id]
-					if addr == "" {
+					if addr == "" || bulk.skips(id, failoverProxy) {
 						continue
 					}
-					go func(addr string) {
+					bulk.start(func() {
 						// The copy says which object it is (the write's ETag),
 						// and the receiver stores it only while that is the
 						// object its metadata names. A copy whose size is not
@@ -883,7 +889,9 @@ func New(cfg *config.Config) (*Server, error) {
 						if versionID != "" {
 							u += "&version=" + url.QueryEscape(versionID)
 						}
-						req, err := http.NewRequest(http.MethodPost, u, reader)
+						ctx, body, stop := cluster.WithPatience(context.Background(), reader, replicaPatience)
+						defer stop()
+						req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
 						if err != nil {
 							return
 						}
@@ -898,12 +906,28 @@ func New(cfg *config.Config) (*Server, error) {
 						if encryptedNow(bucket) {
 							req.Header.Set(api.BucketEncryptedHeader, "1")
 						}
-						if resp, err := replClient.Do(req); err == nil {
-							resp.Body.Close()
+						resp, err := replClient.Do(req)
+						if err != nil {
+							bulk.failed(id, err)
+							return
 						}
-					}(addr)
+						resp.Body.Close()
+					})
 				}
+			}
+			s3h.SetPlacementReplicator(func(bucket, key, versionID, etag string, size int64) {
+				send(bucket, key, versionID, etag, size, nil)
 			})
+			placement = storage.Placement{Written: s3h.NoteWritten, Copy: s3h.ReplicatePlacement}
+			// Writers with nobody to wait for, which store objects as fast as the disk
+			// takes them, go on only as fast as the copies do.
+			inBulk := func() storage.Placement {
+				bulk := newBulkCopies()
+				return storage.Placement{Written: s3h.NoteWritten, Copy: func(bucket, key, versionID, etag string, size int64) {
+					send(bucket, key, versionID, etag, size, bulk)
+				}}
+			}
+			pulledPlacement, migrationPlacement = inBulk(), inBulk()
 		}
 	}
 
@@ -1077,6 +1101,7 @@ func New(cfg *config.Config) (*Server, error) {
 				slog.Warn("active-active on a cluster: of two concurrent writes to a key with versioning, sites may disagree on which is current until the next write; the highest-version-ID rule is off on clusters, where a lagging node could break it")
 			}
 			biDirWorker = replication.NewBiDirectionalWorker(metaStore, engine, cfg.Replication)
+			biDirWorker.SetPlacement(pulledPlacement)
 			changeLog := biDirWorker.ChangeLog()
 			siteID := biDirWorker.SiteID()
 			deleteClocks = &replication.DeleteClocks{}
@@ -1216,6 +1241,7 @@ func New(cfg *config.Config) (*Server, error) {
 			cfg.Scanner.TimeoutSecs, cfg.Scanner.QuarantineBucket,
 			cfg.Scanner.FailClosed, cfg.Scanner.MaxScanSizeBytes, 256)
 		scanWorker.SetReaper(reapOne)
+		scanWorker.SetPlacement(placement)
 		s3h.SetScanFunc(func(bucket, key string, size int64, versionID, etag string) {
 			scanWorker.Scan(scanner.ScanJob{Bucket: bucket, Key: key, Size: size, VersionID: versionID, ETag: etag})
 		})
@@ -1264,6 +1290,7 @@ func New(cfg *config.Config) (*Server, error) {
 	var lambdaMgr *lambda.TriggerManager
 	if cfg.Lambda.Enabled {
 		lambdaMgr = lambda.NewTriggerManager(metaStore, engine, cfg.Lambda)
+		lambdaMgr.SetPlacement(placement)
 		if cfg.Lambda.AllowPrivateEndpoints {
 			lambdaMgr.AllowPrivateEndpoints(true)
 		}
@@ -1288,6 +1315,7 @@ func New(cfg *config.Config) (*Server, error) {
 		metaStore:            metaStore,
 		engine:               engine,
 		reapElsewhere:        reapOne,
+		migrationPlacement:   migrationPlacement,
 		keyMgr:               keyMgr,
 		s3h:                  s3h,
 		metrics:              mc,
@@ -1349,7 +1377,9 @@ func (s *Server) Run() error {
 	if LogBroadcaster != nil {
 		apiHandler.SetLogBroadcaster(LogBroadcaster)
 	}
-	apiHandler.SetMigrator(newMigrator(s.cfg, s.metaStore, s.engine))
+	migrator := newMigrator(s.cfg, s.metaStore, s.engine)
+	migrator.SetPlacement(s.migrationPlacement)
+	apiHandler.SetMigrator(migrator)
 	apiHandler.SetSnapshotManager(snapshot.NewManager(s.metaStore))
 	// Per-bucket encryption controls (enable/rotate/shred) for the dashboard share
 	// the SAME manager as the engine, so a shred evicts the live key cache too.

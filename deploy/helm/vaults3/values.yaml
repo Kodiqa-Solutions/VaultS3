@@ -65,6 +65,7 @@ config: |
     port: 9000
     shutdown_timeout_secs: 30
     idle_timeout_secs: 650
+    send_timeout_secs: 21600
   storage:
     data_dir: "/data"
     metadata_dir: "/metadata"

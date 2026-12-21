@@ -7,6 +7,7 @@ export interface Settings {
     domain?: string
     shutdownTimeoutSecs: number
     idleTimeoutSecs: number
+    sendTimeoutSecs: number
     tlsEnabled: boolean
   }
   storage: {

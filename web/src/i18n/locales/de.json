@@ -226,6 +226,7 @@
   "settings.tls": "TLS",
   "settings.shutdownTimeout": "Shutdown-Zeitlimit",
   "settings.idleTimeout": "Zeitlimit für inaktive Verbindungen",
+  "settings.sendTimeout": "Zeitlimit für stockende Downloads",
   "settings.storage": "Speicher",
   "settings.dataDirectory": "Datenverzeichnis",
   "settings.metadataDirectory": "Metadaten-Verzeichnis",

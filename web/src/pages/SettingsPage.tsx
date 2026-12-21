@@ -79,6 +79,7 @@ export default function SettingsPage() {
           <Row label={t('settings.tls')} value={settings.server.tlsEnabled ? t('common.enabled') : t('common.disabled')} />
           <Row label={t('settings.shutdownTimeout')} value={`${settings.server.shutdownTimeoutSecs}s`} />
           <Row label={t('settings.idleTimeout')} value={`${settings.server.idleTimeoutSecs}s`} />
+          <Row label={t('settings.sendTimeout')} value={settings.server.sendTimeoutSecs ? `${settings.server.sendTimeoutSecs}s` : '-'} />
         </Section>
 
         {/* Storage */}

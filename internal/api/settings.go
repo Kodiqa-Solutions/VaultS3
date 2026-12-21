@@ -15,6 +15,7 @@ type settingsResponse struct {
 		Domain              string `json:"domain,omitempty"`
 		ShutdownTimeoutSecs int    `json:"shutdownTimeoutSecs"`
 		IdleTimeoutSecs     int    `json:"idleTimeoutSecs"`
+		SendTimeoutSecs     int    `json:"sendTimeoutSecs"` // 0: no limit
 		TLSEnabled          bool   `json:"tlsEnabled"`
 	} `json:"server"`
 	Storage struct {
@@ -66,6 +67,7 @@ func (h *APIHandler) handleSettings(w http.ResponseWriter, _ *http.Request) {
 	resp.Server.Domain = h.cfg.Server.Domain
 	resp.Server.ShutdownTimeoutSecs = h.cfg.Server.ShutdownTimeoutSecs
 	resp.Server.IdleTimeoutSecs = h.cfg.Server.EffectiveIdleTimeoutSecs()
+	resp.Server.SendTimeoutSecs = h.cfg.Server.EffectiveSendTimeoutSecs()
 	resp.Server.TLSEnabled = h.cfg.Server.TLS.Enabled
 
 	resp.Storage.DataDir = h.cfg.Storage.DataDir

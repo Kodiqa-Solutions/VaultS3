@@ -226,6 +226,7 @@
   "settings.tls": "TLS",
   "settings.shutdownTimeout": "Таймаут завершения",
   "settings.idleTimeout": "Таймаут простоя соединения",
+  "settings.sendTimeout": "Таймаут зависшей загрузки",
   "settings.storage": "Хранилище",
   "settings.dataDirectory": "Каталог данных",
   "settings.metadataDirectory": "Каталог метаданных",

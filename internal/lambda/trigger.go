@@ -66,6 +66,7 @@ type triggerJob struct {
 
 // TriggerManager dispatches S3 events to lambda function URLs.
 type TriggerManager struct {
+	placement       storage.Placement
 	store           metadata.StoreAPI
 	engine          storage.Engine
 	client          *http.Client
@@ -246,6 +247,8 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			slog.Error("lambda output not stored: the output bucket has versioning, which lambda output does not support", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket)
 			return
 		}
+		sendCopies := func() {}
+		defer func() { sendCopies() }() // once the locks are released
 		defer storage.LockObjectKeyShared(job.trigger.OutputBucket, outputKey)()
 		defer storage.LockCommit(job.trigger.OutputBucket, outputKey)()
 		cur, err := m.store.GetObjectMetaConsistent(job.trigger.OutputBucket, outputKey)
@@ -270,6 +273,8 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			return
 		}
 
+		m.placement.NoteWritten(job.trigger.OutputBucket, outputKey, "", etag)
+
 		// The metadata error used to be dropped, and the record carried no
 		// ETag. A failed write left bytes no metadata refers to, which the
 		// orphan reclaim later deletes, while the log said the output was stored.
@@ -290,9 +295,13 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 			return
 		}
 
+		sendCopies = func() { m.placement.SendCopies(job.trigger.OutputBucket, outputKey, "", etag, written) }
 		slog.Info("lambda trigger stored output", "trigger_id", job.trigger.ID, "bucket", job.trigger.OutputBucket, "key", outputKey, "bytes", len(responseBody))
 	}
 }
+
+// SetPlacement wires how a cluster learns of data written here.
+func (m *TriggerManager) SetPlacement(p storage.Placement) { m.placement = p }
 
 // expandTemplate expands {bucket}, {key}, {ext} placeholders in the output key template.
 func expandTemplate(tmpl, bucket, key string) string {

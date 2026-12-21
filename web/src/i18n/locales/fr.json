@@ -226,6 +226,7 @@
   "settings.tls": "TLS",
   "settings.shutdownTimeout": "Délai d'arrêt",
   "settings.idleTimeout": "Délai des connexions inactives",
+  "settings.sendTimeout": "Délai des téléchargements bloqués",
   "settings.storage": "Stockage",
   "settings.dataDirectory": "Répertoire des données",
   "settings.metadataDirectory": "Répertoire des métadonnées",

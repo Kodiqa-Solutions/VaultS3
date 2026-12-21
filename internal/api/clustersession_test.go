@@ -507,7 +507,7 @@ func TestPasswordThatIsAlsoTheClusterSecret(t *testing.T) {
 }
 
 func TestAnswerOfTheOwnerMayTakeLongerForALargeFile(t *testing.T) {
-	if small, large := answerPatience(1<<20), answerPatience(20<<30); small != forwardPatience || large < time.Hour {
+	if small, large := cluster.AnswerPatience(forwardPatience, 1<<20), cluster.AnswerPatience(forwardPatience, 20<<30); small != forwardPatience || large < time.Hour {
 		t.Errorf("small %v, 20 GB %v", small, large)
 	}
 }

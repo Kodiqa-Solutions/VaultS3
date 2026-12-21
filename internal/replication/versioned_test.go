@@ -14,6 +14,9 @@ import (
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage/placementtest"
+	"net/http"
+	"net/http/httptest"
 )
 
 // vid makes a version ID the way the server does: creation time, then random.
@@ -382,5 +385,38 @@ func TestReplicatedVersionGetsTheBucketsDefaultRetention(t *testing.T) {
 	m, _ := local.store.GetObjectVersion("ver", "k", c.VersionID)
 	if m == nil || m.RetentionMode != "GOVERNANCE" || m.RetentionUntil < now.Unix()+2*86400 {
 		t.Fatalf("replicated version retention %+v", m)
+	}
+}
+
+// The nodes of a site do not pull a version one of them has recorded, so that one
+// sends it on. A plain change is pulled by each of them.
+func TestPulledVersionIsCopiedToTheOtherNodes(t *testing.T) {
+	remote, local := newSite(t), newSite(t)
+	now := time.Now()
+	one := remote.putVersion(t, "b", "k", vid(now, 1), "one", now, nil)
+	marker := remote.deleteMarker(t, "b", "k", vid(now.Add(time.Second), 2), now)
+	local.versionedBucket(t, "b")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("versionId") != "" {
+			_, _ = io.WriteString(w, "one")
+			return
+		}
+		_, _ = io.WriteString(w, "plain")
+	}))
+	defer srv.Close()
+	w := NewBiDirectionalWorker(local.store, local.engine, config.ReplicationConfig{SiteID: "local", Peers: []config.ReplicationPeer{{Name: "p", URL: srv.URL}}})
+	placement, sent := placementtest.Watch(t, local.store)
+	noted := 0
+	watch := placement.Written
+	placement.Written = func(bucket, key, version, etag string) { noted++; watch(bucket, key, version, etag) }
+	w.SetPlacement(placement)
+	plain := ChangeEntry{Bucket: "plain", Key: "k", EventType: "put", SiteID: "remote", VectorClock: VectorClock{"remote": 1}, Timestamp: now.UnixNano()}
+	for _, c := range []ChangeEntry{one, one, marker, plain} {
+		if err := w.applyRemoteChange(context.Background(), w.peers["p"], c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sent(); len(got) != 1 || got[0] != "b/k@"+one.VersionID || noted != 1 {
+		t.Errorf("sent %v, noted %d files, want the version once, and only its file noted", got, noted)
 	}
 }

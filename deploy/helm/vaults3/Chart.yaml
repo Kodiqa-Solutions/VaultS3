@@ -4,8 +4,8 @@ description: Lightweight S3-compatible object storage with a built-in dashboard,
 type: application
 # version  = the chart version (bump on chart changes)
 # appVersion = the VaultS3 image tag this chart defaults to
-version: 0.2.21
-appVersion: "5.0.21"
+version: 0.2.22
+appVersion: "5.0.22"
 home: https://github.com/Kodiqa-Solutions/VaultS3
 sources:
   - https://github.com/Kodiqa-Solutions/VaultS3
@@ -25,17 +25,13 @@ icon: https://raw.githubusercontent.com/Kodiqa-Solutions/VaultS3/main/assets/log
 # fixed or security), with the highlights of CHANGELOG.md.
 annotations:
   artifacthub.io/changes: |
-    - kind: security
-      description: "VaultS3 5.0.21: on a cluster a new admin password holds on every node"
     - kind: fixed
-      description: "VaultS3 5.0.21: on a cluster the dashboard works whichever node answers, also behind a Service that spreads requests"
+      description: "VaultS3 5.0.22: a client that stopped reading its download no longer holds its connection or delays a restart (server.send_timeout_secs)"
       links:
         - name: Changelog
           url: https://github.com/Kodiqa-Solutions/VaultS3/blob/main/CHANGELOG.md
     - kind: fixed
-      description: "VaultS3 5.0.21: deleting the folder marker a/ in the dashboard no longer deletes the object a"
-    - kind: fixed
-      description: "VaultS3 5.0.21: files uploaded in the dashboard are copied to the other nodes at once"
+      description: "VaultS3 5.0.22: on a cluster, migrated objects and lambda output are copied to the other nodes at once"
   artifacthub.io/license: AGPL-3.0
   artifacthub.io/category: storage
   artifacthub.io/links: |
@@ -47,4 +43,4 @@ annotations:
       url: https://vaults3.com/migrate-from-minio
   artifacthub.io/images: |
     - name: vaults3
-      image: eniz1806/vaults3:5.0.21
+      image: eniz1806/vaults3:5.0.22

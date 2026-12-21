@@ -52,10 +52,10 @@ const maxHeaderBytes = 256 << 10
 //
 // ReadTimeout and WriteTimeout stay unset on purpose. They cover the whole
 // body, so any fixed value would cut off a large upload or download on a slow
-// link. Once the headers are read, net/http clears the header deadline, and
+// link. A download is bounded by its progress instead (sendtimeout.go). Once the headers are read, net/http clears the header deadline, and
 // the body is read with no deadline, exactly as before.
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
+	srv := &http.Server{
 		Addr:              addr,
 		Handler:           boundBodyDrain(handler),
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -66,6 +66,16 @@ func newHTTPServer(addr string, handler http.Handler) *http.Server {
 		// long presigned URLs and metadata.
 		MaxHeaderBytes: maxHeaderBytes,
 	}
+	s := &senders{limit: sendTimeout}
+	srv.Handler = boundBodyDrain(s.handler(handler))
+	srv.ConnState = s.idle
+	if sendTimeout > 0 {
+		// An HTTP/2 connection that takes nothing more: the reset of a stream is
+		// stuck behind the data it could not send, and the handler with it.
+		srv.HTTP2 = &http.HTTP2Config{WriteByteTimeout: sendTimeout}
+	}
+	srv.RegisterOnShutdown(s.drain)
+	return srv
 }
 
 // boundBodyDrain sets a read deadline once the handler has answered, so the

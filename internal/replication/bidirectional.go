@@ -39,6 +39,7 @@ type SyncResponse struct {
 // BiDirectionalWorker handles active-active replication between VaultS3 sites.
 // It periodically pulls changes from each peer, resolves conflicts, and applies them locally.
 type BiDirectionalWorker struct {
+	placement storage.Placement
 	store     metadata.StoreAPI
 	engine    storage.Engine
 	changeLog *ChangeLog
@@ -446,6 +447,8 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 	if getResp.ContentLength >= 0 && written != getResp.ContentLength {
 		return fmt.Errorf("fetched %d of %d bytes", written, getResp.ContentLength)
 	}
+	// Neither noted nor sent on: every node of the site pulls such a change itself,
+	// and with encryption each gets another ETag for the same content.
 
 	// Merge vector clocks and store metadata
 	mergedVC := change.VectorClock.Clone()
@@ -619,6 +622,11 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 		return err
 	}
 
+	// A node that has the record of a version does not pull it: the one that stored it
+	// sends it on, once the locks are released.
+	sendCopies := func() {}
+	defer func() { sendCopies() }()
+
 	meta := metadata.ObjectMeta{
 		Bucket:       change.Bucket,
 		Key:          change.Key,
@@ -672,6 +680,7 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 		if meta.ETag == "" {
 			meta.ETag = etag
 		}
+		w.placement.NoteWritten(change.Bucket, change.Key, change.VersionID, meta.ETag)
 		headersToMeta(resp.Header, &meta, true)
 		// A version that arrives with no retention gets this bucket's
 		// default, as a write here would.
@@ -708,8 +717,14 @@ func (w *BiDirectionalWorker) applyRemoteVersion(ctx context.Context, peer confi
 			return fmt.Errorf("point the key at the new version: %w", err)
 		}
 	}
+	if !meta.DeleteMarker {
+		sendCopies = func() { w.placement.SendCopies(meta.Bucket, meta.Key, meta.VersionID, meta.ETag, meta.Size) }
+	}
 	return nil
 }
+
+// SetPlacement wires how a cluster learns of data written here.
+func (w *BiDirectionalWorker) SetPlacement(p storage.Placement) { w.placement = p }
 
 // newerThanCurrent reports whether version m becomes the key's current one.
 func newerThanCurrent(m metadata.ObjectMeta, cur *metadata.ObjectMeta) bool {

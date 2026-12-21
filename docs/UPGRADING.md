@@ -64,6 +64,14 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.22
+
+Nothing to migrate, and rolling back to 5.0.21 is safe.
+
+A client that takes nothing of its download for 6 hours is disconnected. Set
+`server.send_timeout_secs` to -1 for no limit as before, or to a few minutes if no
+buffering proxy such as nginx is in front of the server.
+
 ## Upgrading to 5.0.21
 
 Nothing to migrate, and rolling back to 5.0.20 is safe. On a single server the only

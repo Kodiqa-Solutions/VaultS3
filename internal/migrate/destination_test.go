@@ -11,6 +11,7 @@ import (
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage/placementtest"
 )
 
 // A migration into a bucket in use replaced a locked object, its retention
@@ -177,5 +178,30 @@ func TestMigrateRefusesContentUnderAFolderNameAndKeepsTheDefaultRetention(t *tes
 	}
 	if d, err := store.GetObjectMeta("b", "doc"); err != nil || !metadata.Locked(d) {
 		t.Errorf("no retention on a migrated object: %+v %v", d, err)
+	}
+}
+
+// On a cluster a migrated object was on one node only until the replica repair ran.
+// One that is refused is not sent.
+func TestMigratedObjectIsCopiedToTheOtherNodes(t *testing.T) {
+	url := stubS3(t, map[string][]byte{"b/one": []byte("source"), "b/held": []byte("source")})
+	store, eng := newLocal(t)
+	if err := store.CreateBucket("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutObjectMeta(metadata.ObjectMeta{Bucket: "b", Key: "held", Size: 4, LegalHold: true}); err != nil {
+		t.Fatal(err)
+	}
+	m, src := NewManager(store, eng), newSource(url, "a", "s", "us-east-1", 5, true)
+	placement, sent := placementtest.Watch(t, store)
+	m.SetPlacement(placement)
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "one", Size: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.copyOne(src, "b", ObjectInfo{Key: "held", Size: 6}); err == nil {
+		t.Error("a locked object was replaced")
+	}
+	if got := sent(); len(got) != 1 || got[0] != "b/one@" {
+		t.Errorf("sent %v", got)
 	}
 }

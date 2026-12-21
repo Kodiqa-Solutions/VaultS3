@@ -91,6 +91,11 @@ func (f *FailoverProxy) ShouldProxy(bucket, key string) string {
 	return holders[0]
 }
 
+// IsNodeDown reports a node the failure detector has given up on.
+func (f *FailoverProxy) IsNodeDown(id string) bool {
+	return f.detector != nil && f.detector.IsNodeDown(id)
+}
+
 // UploadTargets returns the addresses of the nodes a file uploaded in the dashboard
 // may be stored on, best first, with "" for this one: its holders, those last that
 // are known to be down.

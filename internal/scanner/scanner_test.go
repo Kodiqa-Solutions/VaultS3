@@ -10,6 +10,7 @@ import (
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage/placementtest"
 )
 
 func newScanRig(t *testing.T, webhookURL string, failClosed bool) (*Scanner, storage.Engine) {
@@ -312,5 +313,19 @@ func TestScannerQuarantinesKeysThatNest(t *testing.T) {
 		if n, err := eng.ObjectSize("quarantine", q.Key); err != nil || n != 5 {
 			t.Errorf("%s: %d bytes, %v", q.Key, n, err)
 		}
+	}
+}
+
+// On a cluster a quarantined object was on one node only until the repair ran.
+func TestQuarantinedObjectIsCopiedToTheOtherNodes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotAcceptable) }))
+	defer srv.Close()
+	s, eng := newScanRig(t, srv.URL, false)
+	placement, sent := placementtest.Watch(t, s.store)
+	s.SetPlacement(placement)
+	putRec(t, s, eng, "evil.txt", "virus")
+	s.processJob(ScanJob{Bucket: "b", Key: "evil.txt", Size: 5})
+	if got := sent(); len(got) != 1 || got[0] != "quarantine/b/evil.txt@" {
+		t.Errorf("sent %v", got)
 	}
 }

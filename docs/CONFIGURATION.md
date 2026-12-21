@@ -31,6 +31,7 @@ server:
   domain: ""  # set to enable virtual-hosted URLs (e.g. "s3.example.com")
   shutdown_timeout_secs: 30  # how long running requests get to finish on shutdown; give the container runtime longer (docker --stop-timeout 35, Kubernetes terminationGracePeriodSeconds 35)
   idle_timeout_secs: 650     # close keep-alive connections idle this long; keep above any proxy's idle timeout (0 means 650)
+  send_timeout_secs: 21600   # close the connection of a client that takes nothing of its download this long; slow ones that go on are not cut (0 means 21600, -1 no limit)
   # `docker stop` waits only 10s before killing the process, so give it more:
   # `docker stop -t 35`, or `stop_grace_period: 35s` in Compose. Kubernetes waits
   # 30s by default (`terminationGracePeriodSeconds`).

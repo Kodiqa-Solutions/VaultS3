@@ -345,6 +345,23 @@ type SecurityConfig struct {
 // negative: the limit cannot be turned off.
 const DefaultIdleTimeoutSecs = 650
 
+// DefaultSendTimeoutSecs is server.send_timeout_secs when it is unset or 0. It is
+// long because of proxies: nginx takes up to 1 GB of an answer ahead of its client,
+// and then nothing until the client has caught up, which can take hours.
+const DefaultSendTimeoutSecs = 6 * 3600
+
+// EffectiveSendTimeoutSecs is how long a client may take nothing of an answer, 0
+// for as long as it likes.
+func (s ServerConfig) EffectiveSendTimeoutSecs() int {
+	switch {
+	case s.SendTimeoutSecs > 0:
+		return s.SendTimeoutSecs
+	case s.SendTimeoutSecs < 0:
+		return 0
+	}
+	return DefaultSendTimeoutSecs
+}
+
 // EffectiveIdleTimeoutSecs is the idle limit the server applies.
 func (s ServerConfig) EffectiveIdleTimeoutSecs() int {
 	if s.IdleTimeoutSecs > 0 {
@@ -362,7 +379,11 @@ type ServerConfig struct {
 	// for this long. Keep it above the idle timeout of any load balancer or
 	// proxy in front (Google Cloud's is 600s), or it may reuse a connection
 	// the server just closed.
-	IdleTimeoutSecs  int       `yaml:"idle_timeout_secs"`
+	IdleTimeoutSecs int `yaml:"idle_timeout_secs"`
+	// SendTimeoutSecs closes the connection of a client that takes nothing of its
+	// answer for this long. It starts again with every piece sent, so it does not
+	// limit a slow download. 0 takes the default, a negative value sets no limit.
+	SendTimeoutSecs  int       `yaml:"send_timeout_secs"`
 	TLS              TLSConfig `yaml:"tls"`
 	InterNodeAddress string    `yaml:"internode_address"` // separate bind address for inter-node traffic
 	// TrustedProxies lists reverse proxies (addresses or CIDRs) whose
@@ -592,6 +613,7 @@ func parse(data []byte) (*Config, error) {
 			Port:                9000,
 			ShutdownTimeoutSecs: 30,
 			IdleTimeoutSecs:     DefaultIdleTimeoutSecs,
+			SendTimeoutSecs:     DefaultSendTimeoutSecs,
 		},
 		Storage: StorageConfig{
 			DataDir:               "./data",

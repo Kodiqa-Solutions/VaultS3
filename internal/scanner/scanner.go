@@ -40,6 +40,7 @@ type ScanResult struct {
 
 // Scanner posts uploaded objects to a configurable webhook for virus scanning.
 type Scanner struct {
+	placement        storage.Placement
 	webhookURL       string
 	quarantineBucket string
 	failClosed       bool
@@ -301,6 +302,9 @@ func (s *Scanner) open(m *metadata.ObjectMeta) (storage.ReadSeekCloser, int64, e
 	return r, size, err
 }
 
+// SetPlacement wires how a cluster learns of data written here.
+func (s *Scanner) SetPlacement(p storage.Placement) { s.placement = p }
+
 // SetReaper wires the cluster hook that drops a quarantined object's data on the
 // other nodes.
 func (s *Scanner) SetReaper(fn func(bucket, key, versionID string)) { s.reap = fn }
@@ -344,6 +348,7 @@ func (s *Scanner) quarantine(obj *metadata.ObjectMeta, reason string) {
 		if n != size {
 			return fmt.Errorf("stored %d of %d bytes", n, size)
 		}
+		s.placement.NoteWritten(q.Bucket, q.Key, "", q.ETag)
 		return s.store.PutObjectMeta(q)
 	}
 	err = store()
@@ -363,6 +368,7 @@ func (s *Scanner) quarantine(obj *metadata.ObjectMeta, reason string) {
 		log.Error("scanner quarantine: failed to write, original kept", "error", err)
 		return
 	}
+	s.placement.SendCopies(q.Bucket, q.Key, "", q.ETag, q.Size)
 
 	// Only the object that was scanned and copied goes: a client may have
 	// replaced it with a clean one meanwhile. And object lock holds here too.

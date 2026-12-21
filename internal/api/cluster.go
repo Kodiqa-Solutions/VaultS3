@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,11 +35,8 @@ func (h *APIHandler) forwardUpload(client *http.Request, ownerAddr, bucket, key,
 	u += "?key=" + url.QueryEscape(key)
 	// For as long as the client sends, however large the file is, but not for an
 	// owner that takes nothing more and does not answer.
-	ctx, cancel := context.WithCancel(client.Context())
-	defer cancel()
-	stalled := time.AfterFunc(forwardPatience, cancel)
-	defer stalled.Stop()
-	body = &patientReader{r: body, stalled: stalled}
+	ctx, body, stop := cluster.WithPatience(client.Context(), body, forwardPatience)
+	defer stop()
 	go func() {
 		defer close(done)
 		hdr := make(textproto.MIMEHeader)
@@ -105,31 +101,6 @@ const forwardedByHeader = "X-VaultS3-Proxy"
 // forwardPatience is how long the owner of a file may take to accept more of it, or
 // to answer.
 var forwardPatience = 2 * time.Minute
-
-// patientReader stops the clock while it waits for the client, which may be slow.
-type patientReader struct {
-	r       io.Reader
-	stalled *time.Timer
-	n       int64
-}
-
-// answerPatience is how long the answer may take once size bytes were sent: with
-// erasure coding the owner reads and writes the whole file again before it answers.
-func answerPatience(size int64) time.Duration {
-	return forwardPatience + time.Duration(size/(5<<20))*time.Second
-}
-
-func (p *patientReader) Read(b []byte) (int, error) {
-	p.stalled.Stop()
-	n, err := p.r.Read(b)
-	p.n += int64(n)
-	if err != nil {
-		p.stalled.Reset(answerPatience(p.n))
-	} else {
-		p.stalled.Reset(forwardPatience)
-	}
-	return n, err
-}
 
 // countingReader counts what was read of a file.
 type countingReader struct {

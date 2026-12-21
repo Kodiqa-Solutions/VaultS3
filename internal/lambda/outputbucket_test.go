@@ -10,6 +10,7 @@ import (
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage/placementtest"
 )
 
 func newManager(t *testing.T) (*TriggerManager, *metadata.Store, *storage.FileSystem) {
@@ -71,5 +72,21 @@ func TestTriggerDoesNotFollowRedirects(t *testing.T) {
 	})
 	if atomic.LoadInt32(&hit) != 0 {
 		t.Error("the call followed the function's redirect")
+	}
+}
+
+// On a cluster the output was on one node only until the replica repair ran.
+func TestTriggerOutputIsCopiedToTheOtherNodes(t *testing.T) {
+	m, store, _ := newManager(t)
+	fn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("output")) }))
+	defer fn.Close()
+	placement, sent := placementtest.Watch(t, store)
+	m.SetPlacement(placement)
+	m.executeTrigger(triggerJob{
+		trigger: metadata.LambdaTrigger{ID: "t", FunctionURL: fn.URL, OutputBucket: "own", OutputKeyTemplate: "out.txt"},
+		bucket:  "own", key: "in.txt", eventType: "s3:ObjectCreated:Put",
+	})
+	if got := sent(); len(got) != 1 || got[0] != "own/out.txt@" {
+		t.Errorf("sent %v", got)
 	}
 }

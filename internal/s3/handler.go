@@ -159,6 +159,13 @@ func (h *Handler) SetPlacementReplicator(fn func(bucket, key, versionID, etag st
 	h.objects.replicatePlacement = fn
 }
 
+// NoteWritten notes which object a data file written outside this package holds.
+func (h *Handler) NoteWritten(bucket, key, versionID, etag string) {
+	if h.objects.copies.Working() {
+		h.objects.copies.Record(bucket, key, versionID, etag, storage.LocalCopySize(h.objects.engine, bucket, key, versionID))
+	}
+}
+
 // ReplicatePlacement copies an object just written on this node to the others
 // of its replica set, for a writer outside this package (the dashboard).
 func (h *Handler) ReplicatePlacement(bucket, key, versionID, etag string, size int64) {

@@ -109,7 +109,8 @@ type Job struct {
 
 // Manager runs migrations from S3-compatible sources into the local store/engine.
 type Manager struct {
-	store metadata.StoreAPI
+	placement storage.Placement
+	store     metadata.StoreAPI
 	// allowPrivateSources lifts the SSRF guard for operators migrating from a
 	// source inside their own network.
 	allowPrivateSources bool
@@ -463,6 +464,7 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	if err := body.Hold(); err != nil {
 		return err
 	}
+	m.placement.NoteWritten(bucket, o.Key, "", etag)
 	ct := obj.ContentType
 	if ct == "" {
 		ct = "application/octet-stream"
@@ -502,8 +504,13 @@ func (m *Manager) copyOne(src *Source, bucket string, o ObjectInfo) error {
 	// keep the authoritative date in metadata, which the S3 API already reports.
 	mt := time.Unix(lastModified, 0)
 	_ = os.Chtimes(m.engine.ObjectPath(bucket, o.Key), mt, mt)
+	body.Release()
+	m.placement.SendCopies(bucket, o.Key, "", etag, written)
 	return nil
 }
+
+// SetPlacement wires how a cluster learns of data written here.
+func (m *Manager) SetPlacement(p storage.Placement) { m.placement = p }
 
 func (m *Manager) bump(job *Job, fn func(*Job)) {
 	m.mu.Lock()
