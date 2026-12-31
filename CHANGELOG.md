@@ -6,6 +6,22 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.24] - 2026-12-31
+### Fixed
+- **A GET during an overwrite of the same key could send the new object's body under
+  the previous object's ETag** (issue #67, reported by @kriyanshii). The read took the
+  object's record and then opened its file, and an overwrite landing in between
+  replaced the file. The read now checks the record again once the data is open and
+  starts over if it changed, so the body always matches the ETag, checksums and
+  headers sent with it. A GET of the `null` version in a bucket with versioning
+  suspended answers `503 SlowDown` to retry when it is overwritten at that moment.
+- **A copy whose source was overwritten at that moment stored the new bytes with the
+  old object's checksums, type and metadata**, so every later read that checks a
+  checksum failed. Such a copy is now refused with `503 SlowDown` and can be sent
+  again.
+- Dashboard build dependency `postcss-selector-parser` 7.2.1 (GHSA-67xj-gfww-g738,
+  build time only, not in the server).
+
 ## [5.0.23] - 2026-12-21
 ### Fixed
 - **Turning versioning on while an upload was running could destroy the previous

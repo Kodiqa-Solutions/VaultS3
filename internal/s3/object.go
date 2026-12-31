@@ -672,6 +672,80 @@ func (h *ObjectHandler) notifyCreated(event string, meta metadata.ObjectMeta) {
 }
 
 // GetObject handles GET /{bucket}/{key} with optional Range support and ?versionId.
+// readAttempts bounds how often a read starts again because the object was
+// replaced while it opened the data.
+const readAttempts = 5
+
+// stillCurrent reports whether meta is still the key's record (byVersion:
+// the record of meta's version) once its data has been opened, as stored
+// bytes. A write replaces the data and writes its record under the key's
+// commit lock, so the record is read again under that lock
+// (storage.LockCommitRead): the same record means the open data is that
+// object's (issue #67). The caller holds none of the key's locks.
+//
+// gone: the record was deleted meanwhile. The open data may then be a later
+// write's, deleted since, so that counts as changed too. A record that cannot
+// be read counts as unchanged: the read goes on as it did before this check.
+//
+// openNote and openKnown are the copy note read with the open data. Only a
+// note that changed since counts: a copy already behind when it was opened is
+// left to the read's own stale-copy checks, which send it to a holder.
+func (h *ObjectHandler) stillCurrent(bucket, key string, meta *metadata.ObjectMeta, byVersion bool, stored int64, openNote string, openKnown bool) (same, gone bool) {
+	if meta.VersionID != "" && meta.VersionID != nullVersionID {
+		return true, false // a version's data is never replaced
+	}
+	unlock := storage.LockCommitRead(bucket, key)
+	defer unlock()
+	var cur *metadata.ObjectMeta
+	var err error
+	switch {
+	case byVersion:
+		cur, err = h.store.GetObjectVersion(bucket, key, meta.VersionID)
+		if err != nil && meta.VersionID == nullVersionID {
+			// An object from before versioning is the null version, recorded
+			// only in the latest pointer.
+			if c, cerr := h.store.GetObjectMeta(bucket, key); cerr == nil && c != nil && c.VersionID == "" {
+				cur, err = c, nil
+			}
+		}
+	case h.readsFromLeader():
+		// Read where the first read was: a follower's own copy of a shard
+		// may still lack the write the first read found on the leader.
+		cur, err = h.store.GetObjectMetaConsistent(bucket, key)
+	default:
+		cur, err = h.store.GetObjectMeta(bucket, key)
+	}
+	if isMetaNotFound(err) || (err == nil && cur == nil) {
+		return false, true
+	}
+	if err != nil {
+		return true, false
+	}
+	// LastModified is in seconds; the SSE-C key tells two writes of the same
+	// plaintext apart within one.
+	if cur.DeleteMarker || cur.ETag != meta.ETag || cur.Size != meta.Size ||
+		cur.LastModified != meta.LastModified || cur.SSECustomerKeyMD5 != meta.SSECustomerKeyMD5 ||
+		(!byVersion && cur.VersionID != meta.VersionID) {
+		return false, false
+	}
+	// On a cluster a write landing from this node records its copy only after
+	// its record went to the leader, and this node may not have applied that
+	// record yet: a copy note that changed since the open is the newer word.
+	if rec, known := h.copies.Lookup(bucket, key, meta.VersionID, stored); known != openKnown || rec != openNote {
+		return false, false
+	}
+	return true, false
+}
+
+// readsFromLeader reports whether this store answers a consistent read from
+// another node than its plain reads (sharded metadata).
+func (h *ObjectHandler) readsFromLeader() bool {
+	_, ok := h.store.(interface {
+		GetObjectVersionConsistent(bucket, key, versionID string) (*metadata.ObjectMeta, error)
+	})
+	return ok
+}
+
 func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
@@ -714,6 +788,19 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 		}
 		if unlockRead != nil {
 			unlockRead()
+		}
+		// The null version is the one replaced in place, in a bucket with
+		// versioning suspended: checked as the latest read is (issue #67).
+		if err == nil {
+			if same, gone := h.stillCurrent(bucket, key, meta, true, size, versionRecorded, versionKnown); !same {
+				_ = reader.Close()
+				if gone {
+					writeS3Error(w, "NoSuchVersion", "Version not found", http.StatusNotFound)
+				} else {
+					writeS3Error(w, "SlowDown", "The object is being overwritten, please retry", http.StatusServiceUnavailable)
+				}
+				return
+			}
 		}
 		if err == nil && size == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
 			_ = reader.Close()
@@ -759,50 +846,93 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 	} else {
 		// Get latest version. Consistent read: barrier-on-miss so a GET right after
 		// a PUT on another cluster node doesn't spuriously 404 (issue #37).
-		var metaErr error
-		meta, metaErr = h.store.GetObjectMetaConsistent(bucket, key)
-		if meta == nil && metadataUnavailable(w, metaErr) {
-			return
-		}
-		if meta != nil && meta.DeleteMarker {
-			w.Header().Set("X-Amz-Delete-Marker", "true")
-			if meta.VersionID != "" {
-				w.Header().Set("X-Amz-Version-Id", meta.VersionID)
+		// The record is read first and the data opened after it. A write that
+		// landed in between replaced the data, so the previous object's ETag
+		// went out with the new object's bytes (issue #67). A write replaces
+		// the data and writes its record under the key's commit lock, so once
+		// the data is open the record is read again under that lock: the same
+		// record means the open data is that object's, which an overwrite
+		// cannot change any more. A changed one is read again.
+		// On a single node the last attempt holds the lock from the record to
+		// the open data, which no write can then come between: it never needs
+		// to give up. A cluster node may not (a read under it would wait for
+		// the key's lock, which a write waiting for this one may hold), so
+		// there a key replaced on every attempt is answered 503 to retry.
+		var stored int64
+		var recorded string
+		var known bool
+		var held func()
+		defer func() {
+			if held != nil {
+				held()
 			}
-			writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
-			return
-		}
+		}()
+		for attempt := 1; ; attempt++ {
+			w.Header().Del("X-Amz-Version-Id") // set again below for the record read now
+			if attempt == readAttempts && !h.copies.Working() {
+				held = storage.LockCommitRead(bucket, key)
+			}
+			var metaErr error
+			meta, metaErr = h.store.GetObjectMetaConsistent(bucket, key)
+			if meta == nil && metadataUnavailable(w, metaErr) {
+				return
+			}
+			if meta != nil && meta.DeleteMarker {
+				w.Header().Set("X-Amz-Delete-Marker", "true")
+				if meta.VersionID != "" {
+					w.Header().Set("X-Amz-Version-Id", meta.VersionID)
+				}
+				writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
+				return
+			}
 
-		if meta == nil {
-			// Metadata is authoritative: a deleted object is gone even if a data
-			// file lingers on a replica node, so don't serve phantom bytes from the
-			// engine (issue #34, same root cause as the phantom HEAD).
-			traceRead404(r, "GET", bucket, key, "meta_nil")
-			writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
-			return
-		}
-		// On a cluster the file is opened and its copy record read under the
-		// key's lock (shared, as client writes take it): a copy arriving from
-		// another node drops the record, replaces the file and records it
-		// again under the exclusive lock, and a read in between found the old
-		// file with no record, judged it by size alone, and served the
-		// previous object (a 10 MiB multipart of the same size, in a soak
-		// test seconds after a node restarted).
-		var unlockRead func()
-		if h.copies.Working() {
-			unlockRead = storage.LockObjectKeyShared(bucket, storage.VersionLockKey(key, meta.VersionID))
-		}
-		if meta.VersionID != "" {
-			// Versioned bucket — read from version storage
-			reader, size, err = h.readObjectData(bucket, key, meta.VersionID)
-			w.Header().Set("X-Amz-Version-Id", meta.VersionID)
-		} else {
-			reader, size, err = h.engine.GetObject(bucket, key)
-		}
-		stored := size // the copy record is kept with the size the engine reads back
-		recorded, known := h.copies.Lookup(bucket, key, meta.VersionID, stored)
-		if unlockRead != nil {
-			unlockRead()
+			if meta == nil {
+				// Metadata is authoritative: a deleted object is gone even if a data
+				// file lingers on a replica node, so don't serve phantom bytes from the
+				// engine (issue #34, same root cause as the phantom HEAD).
+				traceRead404(r, "GET", bucket, key, "meta_nil")
+				writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
+				return
+			}
+			// On a cluster the file is opened and its copy record read under the
+			// key's lock (shared, as client writes take it): a copy arriving from
+			// another node drops the record, replaces the file and records it
+			// again under the exclusive lock, and a read in between found the old
+			// file with no record, judged it by size alone, and served the
+			// previous object (a 10 MiB multipart of the same size, in a soak
+			// test seconds after a node restarted).
+			var unlockRead func()
+			if h.copies.Working() {
+				unlockRead = storage.LockObjectKeyShared(bucket, storage.VersionLockKey(key, meta.VersionID))
+			}
+			if meta.VersionID != "" {
+				// Versioned bucket — read from version storage
+				reader, size, err = h.readObjectData(bucket, key, meta.VersionID)
+				w.Header().Set("X-Amz-Version-Id", meta.VersionID)
+			} else {
+				reader, size, err = h.engine.GetObject(bucket, key)
+			}
+			stored = size // the copy record is kept with the size the engine reads back
+			recorded, known = h.copies.Lookup(bucket, key, meta.VersionID, stored)
+			if unlockRead != nil {
+				unlockRead()
+			}
+			if held != nil {
+				held()
+				held = nil
+				break
+			}
+			if err != nil {
+				break
+			}
+			if same, _ := h.stillCurrent(bucket, key, meta, false, stored, recorded, known); same {
+				break
+			}
+			_ = reader.Close()
+			if attempt == readAttempts {
+				writeS3Error(w, "SlowDown", "The object is being overwritten, please retry", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if err == nil && size == 0 && meta.Size > 0 && storage.IsDirMarker(key) {
 			// Not an empty answer under the ETag of something else.

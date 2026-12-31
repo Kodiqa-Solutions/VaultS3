@@ -64,6 +64,14 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.24
+
+Nothing to migrate, and rolling back to 5.0.23 is safe.
+
+A copy whose source is overwritten at the same moment is refused with `503 SlowDown`;
+S3 clients send it again on their own. On a cluster, a GET of a key that is overwritten
+again and again may also answer `503 SlowDown` to retry.
+
 ## Upgrading to 5.0.23
 
 Nothing to migrate, and rolling back to 5.0.22 is safe.

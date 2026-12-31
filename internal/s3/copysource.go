@@ -148,6 +148,21 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 		return nil, nil, 0, false
 	}
 
+	// The source's record was read before its data was opened. Overwritten in
+	// between, the copy took the new bytes with the old object's checksums,
+	// type and metadata, and every later read that checks a checksum failed
+	// (issue #67). A stored size of -1 leaves the copy note out: the size read
+	// here is the plaintext or the range.
+	if same, gone := h.stillCurrent(src.bucket, src.key, meta, src.versionID != "", -1, "", false); !same {
+		_ = reader.Close()
+		if gone {
+			writeS3Error(w, "NoSuchKey", "Source object not found", http.StatusNotFound)
+		} else {
+			writeS3Error(w, "SlowDown", "The source object is being overwritten, please retry", http.StatusServiceUnavailable)
+		}
+		return nil, nil, 0, false
+	}
+
 	if meta.SSECustomerKeyMD5 != "" {
 		k, perr := parseSSECHeadersNamed(r, hdrCopySSECAlgo, hdrCopySSECKey, hdrCopySSECKeyMD5)
 		if perr != nil || k == nil {

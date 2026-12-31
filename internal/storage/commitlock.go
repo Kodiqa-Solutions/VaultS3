@@ -13,6 +13,21 @@ import "sync"
 // while a client is still sending. A holder of the key's shared or exclusive
 // lock (LockObjectKey) may take this one, and not the other way round.
 func LockCommit(bucket, key string) (unlock func()) {
+	return lockCommit(bucket, key, false)
+}
+
+// LockCommitRead is the reader's side of LockCommit. A reader holding it sees
+// no change of the key's record or data: a write replaces the data and writes
+// its record under LockCommit, so the two never disagree for a reader that
+// checks under this lock. Readers do not wait for each other.
+//
+// It takes no other lock, and a caller must hold none of the key's locks when
+// taking it: a reader checks under it after it has opened the data.
+func LockCommitRead(bucket, key string) (unlock func()) {
+	return lockCommit(bucket, key, true)
+}
+
+func lockCommit(bucket, key string, read bool) (unlock func()) {
 	id := bucket + "\x00" + key
 	commitLocks.mu.Lock()
 	if commitLocks.m == nil {
@@ -25,11 +40,19 @@ func LockCommit(bucket, key string) (unlock func()) {
 	}
 	l.refs++
 	commitLocks.mu.Unlock()
-	l.mu.Lock()
+	if read {
+		l.mu.RLock()
+	} else {
+		l.mu.Lock()
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.mu.Unlock()
+			if read {
+				l.mu.RUnlock()
+			} else {
+				l.mu.Unlock()
+			}
 			commitLocks.mu.Lock()
 			if l.refs--; l.refs == 0 {
 				delete(commitLocks.m, id)
@@ -40,7 +63,7 @@ func LockCommit(bucket, key string) (unlock func()) {
 }
 
 type commitLock struct {
-	mu   sync.Mutex
+	mu   sync.RWMutex
 	refs int
 }
 
