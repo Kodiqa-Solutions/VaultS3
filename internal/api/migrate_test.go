@@ -86,3 +86,24 @@ func TestMigrationStartDoesNotQuoteTheSource(t *testing.T) {
 		t.Errorf("bad endpoint: %d %s, want 400 naming the scheme", rec.Code, rec.Body)
 	}
 }
+
+// A source bucket whose name starts with '.' or '_' was refused only inside
+// the job: the start answered 202, the job then failed at that bucket and
+// never copied the valid buckets listed after it. The start now answers 400
+// naming the bucket, before anything runs. Start checks names before it
+// contacts the source when the buckets are listed, so no source is needed.
+func TestMigrationStartRefusesAReservedBucketName(t *testing.T) {
+	m := migrate.NewManager(nil, nil)
+	m.AllowPrivateSources(true)
+	h := &APIHandler{}
+	h.SetMigrator(m)
+	rec := httptest.NewRecorder()
+	h.handleMigrateStart(rec, httptest.NewRequest(http.MethodPost, "/api/v1/migrate",
+		strings.NewReader(`{"endpoint":"http://127.0.0.1:1","accessKey":"k","secretKey":"s","buckets":["photos","_logs","docs"]}`)))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "_logs") {
+		t.Fatalf("got %d %s, want 400 naming _logs", rec.Code, rec.Body)
+	}
+	if jobs := m.ListJobs(); len(jobs) != 0 {
+		t.Fatalf("a job was started: %+v", jobs)
+	}
+}

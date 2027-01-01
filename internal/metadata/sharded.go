@@ -3,6 +3,7 @@ package metadata
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -443,7 +444,13 @@ func (s *ShardedStore) UpdateLastAccess(bucket, key string) {
 // --- Object writes ---
 
 func (s *ShardedStore) PutObjectMeta(meta ObjectMeta) error {
-	return s.write(meta.Bucket, cmdPutObjectMeta, meta)
+	err := s.write(meta.Bucket, cmdPutObjectMeta, meta)
+	return s.settleBucketDelete(meta.Bucket, err, func() {
+		if meta.VersionID != "" {
+			s.undoRecord(s.DeleteObjectVersion(meta.Bucket, meta.Key, meta.VersionID), meta)
+		}
+		s.undoRecord(s.DeleteObjectMeta(meta.Bucket, meta.Key), meta)
+	})
 }
 
 func (s *ShardedStore) DeleteObjectMeta(bucket, key string) error {
@@ -462,7 +469,76 @@ func (s *ShardedStore) SetObjectTier(bucket, key, tier string) error {
 }
 
 func (s *ShardedStore) PutObjectVersion(meta ObjectMeta) error {
-	return s.write(meta.Bucket, cmdPutObjectVersion, meta)
+	err := s.write(meta.Bucket, cmdPutObjectVersion, meta)
+	return s.settleBucketDelete(meta.Bucket, err, func() {
+		s.undoRecord(s.DeleteObjectVersion(meta.Bucket, meta.Key, meta.VersionID), meta)
+	})
+}
+
+// BucketDeleteSettleTimeout bounds how long a write flagged by its shard
+// (ErrBucketDeleteInFlight) waits for the bucket delete to end. A variable for
+// tests.
+var BucketDeleteSettleTimeout = 10 * time.Second
+
+// settleBucketDelete turns the answer of an object record write into the one
+// the caller gets. A record the shard flagged is stored, but a bucket delete
+// found the bucket empty shortly before it, so the bucket may be removed right
+// after, taking the record with it while its writer was told it was stored.
+// The control group decides: a bucket that is gone has the record undone and
+// the write refused with ErrNoSuchBucket; a bucket created after that check,
+// or one still there once the delete had time to end (it failed), keeps it.
+func (s *ShardedStore) settleBucketDelete(bucket string, err error, undo func()) error {
+	since, created, flagged := BucketDeleteInFlight(err)
+	if !flagged {
+		return err
+	}
+	start := time.Now()
+	deadline := start.Add(BucketDeleteSettleTimeout)
+	// The delete proposes the bucket's removal right after its check, so it
+	// has ended once the check is this old, whenever the write came.
+	if since > 0 {
+		if end := time.Unix(0, since).Add(BucketDeleteSettleTimeout); end.Before(deadline) {
+			deadline = end
+		}
+	}
+	for {
+		if berr := s.DistributedStore.ReadBarrier(); berr == nil {
+			info, gerr := s.DistributedStore.Store.GetBucket(bucket)
+			switch {
+			case gerr != nil && strings.Contains(gerr.Error(), "bucket not found"):
+				undo()
+				return fmt.Errorf("%w: %s was deleted while the write committed", ErrNoSuchBucket, bucket)
+			case gerr == nil && info != nil && created != 0:
+				// The check named the bucket it found empty. Another one is
+				// a bucket created again since; the same one is still being
+				// deleted (or its delete failed, which the deadline covers).
+				if info.CreatedAt.UnixNano() != created {
+					return nil
+				}
+			case gerr == nil && info != nil && info.CreatedAt.UnixNano() > since:
+				// A check from a node that did not name the bucket: judged by
+				// the clocks, as before.
+				return nil // created again after the delete's check
+			}
+		} else {
+			slog.Debug("metadata: cannot tell whether a bucket delete ended", "bucket", bucket, "error", berr)
+		}
+		if !time.Now().Before(deadline) {
+			// Stored, and as far as can be told the bucket is there: what
+			// every write was answered before.
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// undoRecord logs a record of a deleted bucket that could not be removed. It is
+// left for a bucket of the same name created later, as before.
+func (s *ShardedStore) undoRecord(err error, meta ObjectMeta) {
+	if err != nil && !errors.Is(err, ErrRecordNotFound) && !strings.Contains(err.Error(), "not found") {
+		slog.Warn("metadata: could not remove the record of a write into a bucket deleted meanwhile",
+			"bucket", meta.Bucket, "key", meta.Key, "version", meta.VersionID, "error", err)
+	}
 }
 
 func (s *ShardedStore) DeleteObjectVersion(bucket, key, versionID string) error {
@@ -488,8 +564,20 @@ func (s *ShardedStore) UpdateObjectVersionMeta(meta ObjectMeta) error {
 // DeleteBucketObjectMeta clears a bucket's object metadata from the shard that
 // owns it. Deleting the bucket record itself stays a control-group write, so a
 // bucket delete is two commits: this one first, then the bucket.
+//
+// The command names the bucket it checks by its creation time, which the
+// control group records once for every member, so a write the shard flags
+// afterwards can tell this bucket from one created again under the same name
+// without comparing the clocks of two nodes.
 func (s *ShardedStore) DeleteBucketObjectMeta(bucket string) error {
-	return s.write(bucket, cmdDeleteBucketObjectMeta, struct{ Bucket string }{bucket})
+	var created int64
+	if info, err := s.DistributedStore.Store.GetBucket(bucket); err == nil && info != nil {
+		created = info.CreatedAt.UnixNano()
+	}
+	return s.write(bucket, cmdDeleteBucketObjectMeta, struct {
+		Bucket          string
+		BucketCreatedAt int64 `json:",omitempty"`
+	}{bucket, created})
 }
 
 // --- Scans ---

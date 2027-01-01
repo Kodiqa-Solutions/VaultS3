@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/storage"
 )
 
 type bucketListItem struct {
@@ -141,7 +142,7 @@ func (h *APIHandler) handleCreateBucket(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
-func (h *APIHandler) handleGetBucket(w http.ResponseWriter, _ *http.Request, name string) {
+func (h *APIHandler) handleGetBucket(w http.ResponseWriter, r *http.Request, name string) {
 	b, err := h.store.GetBucket(name)
 	if err != nil || b == nil {
 		writeError(w, http.StatusNotFound, "bucket not found")
@@ -160,18 +161,35 @@ func (h *APIHandler) handleGetBucket(w http.ResponseWriter, _ *http.Request, nam
 		MaxObjects:   b.MaxObjects,
 		Durability:   h.store.BucketDurability(name, h.cfg.Erasure.Enabled, h.cfg.Cluster.Placement.ReplicaCount),
 	}
-	if len(policyBytes) > 0 {
+	// The route is gated on s3:ListBucket, but the policy names principals,
+	// address ranges and prefixes that S3 shows only with s3:GetBucketPolicy.
+	// It is left out for a caller without that grant instead of failing the
+	// whole page.
+	if len(policyBytes) > 0 && h.mayReadBucketPolicy(r, name) {
 		detail.Policy = json.RawMessage(policyBytes)
 	}
 
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// bucketDeletePatience is how long a bucket delete waits for writes committing
+// in the bucket to end. A variable for tests.
+var bucketDeletePatience = 10 * time.Second
+
 func (h *APIHandler) handleDeleteBucket(w http.ResponseWriter, _ *http.Request, name string) {
 	if !h.store.BucketExists(name) {
 		writeError(w, http.StatusNotFound, "bucket not found")
 		return
 	}
+
+	// As the S3 DeleteBucket: no write commits in the bucket on this node while
+	// it is checked and deleted (storage.LockBucketDelete).
+	unlockGate, ok := storage.LockBucketDelete(name, bucketDeletePatience)
+	if !ok {
+		writeError(w, http.StatusConflict, "objects are being written to the bucket, retry")
+		return
+	}
+	defer unlockGate()
 
 	// Emptiness comes from the metadata store, which sees versions and delete
 	// markers. The disk walk skipped .vs/ before 5.0.11, so a versioning
@@ -198,20 +216,32 @@ func (h *APIHandler) handleDeleteBucket(w http.ResponseWriter, _ *http.Request, 
 		return
 	}
 
-	h.store.DeleteBucketPolicy(name)
 	// Two phases, object metadata first. When metadata is sharded the records
 	// live in the shard that owns the bucket, not with the bucket record, so
 	// dropping the bucket while that shard is unreachable would strand them:
 	// nothing would own them and a bucket recreated with the same name would
 	// inherit them (issue #50).
 	if err := h.store.DeleteBucketObjectMeta(name); err != nil {
+		if metadata.IsBucketNotEmpty(err) {
+			writeError(w, http.StatusConflict, "bucket is not empty")
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "could not clear the bucket's object metadata, retry")
 		return
 	}
 	if err := h.store.DeleteBucket(name); err != nil {
+		if metadata.IsBucketNotEmpty(err) {
+			writeError(w, http.StatusConflict, "bucket is not empty")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to delete bucket")
 		return
 	}
+	// The policy and the folder go only once the bucket is gone. Removed
+	// before the metadata steps, a delete those refused (a write committed
+	// through another node) left the bucket without its policy, Denies
+	// included.
+	h.store.DeleteBucketPolicy(name)
 	h.engine.DeleteBucketDir(name)
 
 	w.WriteHeader(http.StatusNoContent)
@@ -236,6 +266,13 @@ func (h *APIHandler) handlePutBucketPolicy(w http.ResponseWriter, r *http.Reques
 	}
 	if err := metadata.ValidateBucketPolicy(body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid policy: "+err.Error())
+		return
+	}
+	// The same refusal as S3 PutBucketPolicy: with BlockPublicPolicy on, a
+	// public policy is not stored, where it would publish the bucket the
+	// moment the block was turned off.
+	if pab, err := h.store.GetPublicAccessBlock(name); err == nil && pab != nil && pab.BlockPublicPolicy && metadata.BucketPolicyIsPublic(body) {
+		writeError(w, http.StatusForbidden, "the bucket's Public Access Block (BlockPublicPolicy) refuses a public policy")
 		return
 	}
 
@@ -265,4 +302,14 @@ func (h *APIHandler) handlePutBucketQuota(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// mayReadBucketPolicy reports whether the console caller may see the bucket
+// policy: the admin, or a user allowed s3:GetBucketPolicy on the bucket.
+func (h *APIHandler) mayReadBucketPolicy(r *http.Request, bucket string) bool {
+	user, err := h.authenticateUser(r)
+	if err != nil {
+		return false
+	}
+	return h.authorizeConsoleAction(r, user, consoleAction{action: "s3:GetBucketPolicy", bucket: bucket}) == nil
 }

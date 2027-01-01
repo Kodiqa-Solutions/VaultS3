@@ -6,6 +6,97 @@ semantic-ish versioning via git tags (`vMAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+## [5.0.25] - 2026-12-31
+### Security
+- **An anonymous request got past a bucket-policy Deny written with `NotPrincipal`,
+  `NotAction` or `NotResource`.** Signed requests were refused, anonymous reads,
+  tags, versions and listings were not. Both now follow the same rule.
+- **A website configuration made the whole bucket readable to anyone**, past the
+  bucket's Public Access Block and a bucket-policy Deny. A website bucket is now
+  served anonymously only when Public Access Block allows public access and no Deny
+  covers the request.
+- **SSE-C on a multipart upload was ignored**: the object was stored unencrypted and
+  read back with or without the key. It is now encrypted with the customer key. Every
+  part and the CompleteMultipartUpload must carry the same key. SSE-C multipart into a
+  bucket with versioning is refused with 501, as single SSE-C uploads there already were.
+- Policy actions are matched without regard to case, as on AWS: a Deny written as
+  `s3:deleteobject` now applies.
+- `security.ip_blocklist` now also applies to the dashboard login and every dashboard
+  request. Failed dashboard logins from IPv6 are counted per /64.
+- A dashboard user who may only list a bucket no longer sees its bucket policy.
+- Self-update checks that the signed checksums name the same version as the release
+  tag, so an older signed release cannot be offered as a newer one.
+- The PUID ownership walk no longer follows a symlink swapped in during the walk.
+### Fixed
+- **A delete whose metadata write failed destroyed the data while the object stayed
+  listed.** On a cluster right after a node restart, a `DELETE ?versionId` could fail with
+  "shard has no leader" after the version's bytes were already gone, leaving a version
+  that listed but could not be read. Every delete (S3, batch, version, dashboard,
+  lifecycle, virus scanner quarantine) now removes the record first and the data after
+  it, so a failed delete leaves the object whole.
+- **ListObjects (V1) with a delimiter could not page past a folder holding more keys than
+  `max-keys`**: the page came back truncated with no `NextMarker` and later keys were
+  never listed. rclone, which uses V1 by default, failed with "received listing v1 with
+  IsTruncated set, no NextMarker and no Contents". V2 `start-after` inside a folder no
+  longer lists it again, folders that hold only deleted objects are no longer shown, and
+  ListObjectVersions now supports `delimiter`.
+- On a cluster, a GET or HEAD of a version no longer answers NoSuchVersion for a version
+  that exists while the node catches up after a restart.
+- On a cluster, an upload committing while its bucket is deleted through another node is
+  now answered 404 NoSuchBucket instead of 200 with the object lost, and deleting an empty
+  bucket through a node that never held its folder answers 204 instead of 500.
+- PutBucketPolicy refuses a public policy with 403 while the bucket's Public Access Block
+  has `BlockPublicPolicy` on, as on AWS.
+- GET and HEAD no longer claim `x-amz-server-side-encryption: AES256` for an object stored
+  unencrypted in a bucket whose encryption was turned on later.
+- Dashboard uploads and rollbacks send bucket event notifications and run lambda
+  triggers, as S3 uploads do. The dashboard's version diff shows text changes again.
+- A migration from a source with a bucket named after the server's own folders is
+  refused with 400 before it starts.
+- The FUSE mount reads a file overwritten by another client at once when it is opened
+  again, instead of failing for up to 5 seconds.
+- **Turning bucket encryption off and on again in the dashboard, or rotating after
+  that, overwrote key version 1**, so every object encrypted before could never be read
+  again. A new key version is created instead. Key changes on one node are also
+  serialized, so two rotations at once can no longer overwrite a key in use.
+- **Push replication sent stale data or nothing for buckets with versioning.** It now
+  sends the current version.
+- **Deleting a bucket while an upload into it was finishing could destroy the
+  acknowledged object**, or leave its record to a bucket of the same name created later.
+  On a single server a bucket delete now waits for writes committing in that bucket (up
+  to 10 seconds, then 409), a refused delete keeps this node's files, and creating a
+  bucket drops leftover records of an earlier one.
+- Version listing no longer skips versions when `null` versions fall on a page edge, and
+  a listing with a prefix no longer reads every version in the bucket.
+- Versioning can no longer be suspended on an Object Lock bucket (409
+  InvalidBucketState), and a legal hold or retention can no longer be set on a delete
+  marker.
+- Lifecycle reads the bucket's versioning state again before expiring an object, so an
+  object from before versioning was turned on is not destroyed.
+- `GET ?partNumber=1` on an object that was not uploaded in parts returns the object.
+- Keys that are not valid UTF-8 are refused with 400, since their records could not
+  keep the key unchanged.
+- A re-encryption run no longer puts back an object deleted while it was rewritten.
+- With compression turned on later, a gzip or zstd file stored while compression was
+  off is returned as stored instead of being decompressed.
+- Dashboard uploads are sent to the virus scanner like S3 uploads.
+- Zip downloads give names with backslashes or drive letters a safe name.
+- Snapshot restore tells replication about the keys it changes.
+- On a cluster: a forwarded write without a body is not sent twice after a broken
+  connection; forged dashboard tokens no longer make a node call a peer on every
+  request; default bucket retention is read after catching up with the cluster.
+- `/health` and `/ready` report a failing metadata store to every probe, and requests
+  for buckets that do not exist no longer fill the per-bucket metrics.
+- Migration and the replication feed refuse bucket names that are the server's own
+  folders.
+- On a filesystem that ignores case or Unicode normalization (macOS, Windows, Docker
+  Desktop bind mounts), the server warns at startup: different keys can share a file
+  there.
+- The FUSE mount lists folders of more than 1000 entries in full, and no longer serves
+  a file overwritten by another client from its cache.
+- The lambda body sent with `include_body` is capped by `lambda.max_body_size` (10 MB by
+  default), and a dropped body is logged.
+
 ## [5.0.24] - 2026-12-31
 ### Fixed
 - **A GET during an overwrite of the same key could send the new object's body under

@@ -10,10 +10,14 @@ import (
 
 const defaultBlockSize = 256 * 1024 // 256KB
 
-// blockKey identifies a cached block.
+// blockKey identifies a cached block. The ETag is part of it: blocks were
+// keyed by name alone, so after another client overwrote an object the mount
+// went on serving the old blocks, or a mix of old and new ones, until the LRU
+// pushed them out.
 type blockKey struct {
 	bucket     string
 	key        string
+	etag       string
 	blockIndex int64
 }
 
@@ -42,10 +46,10 @@ func NewBlockCache(maxBytes int64) *BlockCache {
 }
 
 // Get returns cached block data or nil on miss.
-func (c *BlockCache) Get(bucket, key string, blockIdx int64) []byte {
+func (c *BlockCache) Get(bucket, key, etag string, blockIdx int64) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k := blockKey{bucket, key, blockIdx}
+	k := blockKey{bucket, key, etag, blockIdx}
 	if e, ok := c.entries[k]; ok {
 		c.lru.MoveToFront(e.lruElem)
 		out := make([]byte, len(e.data))
@@ -56,10 +60,10 @@ func (c *BlockCache) Get(bucket, key string, blockIdx int64) []byte {
 }
 
 // Put stores block data, evicting LRU entries if over budget.
-func (c *BlockCache) Put(bucket, key string, blockIdx int64, data []byte) {
+func (c *BlockCache) Put(bucket, key, etag string, blockIdx int64, data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k := blockKey{bucket, key, blockIdx}
+	k := blockKey{bucket, key, etag, blockIdx}
 	if _, ok := c.entries[k]; ok {
 		return
 	}
@@ -81,7 +85,8 @@ func (c *BlockCache) Put(bucket, key string, blockIdx int64, data []byte) {
 	}
 }
 
-// Invalidate removes all cached blocks for a given object.
+// Invalidate removes all cached blocks for a given object, whatever version
+// they were read from.
 func (c *BlockCache) Invalidate(bucket, key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -99,9 +104,24 @@ func (c *BlockCache) Invalidate(bucket, key string) {
 	}
 }
 
+// InvalidateVersion removes the cached blocks of one version of an object.
+// Blocks of other versions, such as the one that replaced it, stay.
+func (c *BlockCache) InvalidateVersion(bucket, key, etag string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.entries {
+		if k.bucket == bucket && k.key == key && k.etag == etag {
+			c.lru.Remove(e.lruElem)
+			c.curBytes -= int64(len(e.data))
+			delete(c.entries, k)
+		}
+	}
+}
+
 // metaEntry caches a HEAD result.
 type metaEntry struct {
 	size   int64
+	etag   string
 	expiry time.Time
 }
 
@@ -130,8 +150,9 @@ func NewMetaCache(headTTL, listTTL time.Duration) *MetaCache {
 	}
 }
 
-// GetHead returns cached size for an object, or ok=false on miss/expiry.
-func (m *MetaCache) GetHead(bucket, key string) (int64, bool) {
+// GetHead returns the cached size and ETag of an object, or ok=false on
+// miss/expiry.
+func (m *MetaCache) GetHead(bucket, key string) (int64, string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, exists := m.heads[bucket+"/"+key]
@@ -139,15 +160,15 @@ func (m *MetaCache) GetHead(bucket, key string) (int64, bool) {
 		if exists {
 			delete(m.heads, bucket+"/"+key)
 		}
-		return 0, false
+		return 0, "", false
 	}
-	return e.size, true
+	return e.size, e.etag, true
 }
 
 const maxMetaCacheEntries = 10000
 
 // PutHead caches a HEAD result.
-func (m *MetaCache) PutHead(bucket, key string, size int64) {
+func (m *MetaCache) PutHead(bucket, key string, size int64, etag string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// Evict expired entries if cache is too large
@@ -170,6 +191,7 @@ func (m *MetaCache) PutHead(bucket, key string, size int64) {
 	}
 	m.heads[bucket+"/"+key] = &metaEntry{
 		size:   size,
+		etag:   etag,
 		expiry: time.Now().Add(m.headTTL),
 	}
 }
@@ -231,6 +253,17 @@ func (m *MetaCache) InvalidateObject(bucket, key string) {
 		if len(k) >= len(bucket) && k[:len(bucket)] == bucket {
 			delete(m.lists, k)
 		}
+	}
+}
+
+// InvalidateHeadVersion removes the cached HEAD result of an object when it
+// still names the version etag, which a read just found replaced. A result
+// that already names another version is newer and stays.
+func (m *MetaCache) InvalidateHeadVersion(bucket, key, etag string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.heads[bucket+"/"+key]; ok && normalizeETag(e.etag) == normalizeETag(etag) {
+		delete(m.heads, bucket+"/"+key)
 	}
 }
 

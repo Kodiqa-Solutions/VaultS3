@@ -325,6 +325,11 @@ lambda:
   # functions running next to the server, such as a docker-compose service.
   allow_private_endpoints: false
   max_response_size: 10485760  # 10MB max response from function
+  # Largest object body a trigger with include_body sends, whatever the
+  # trigger's own max_body_size says (bucket owners set that one). Larger
+  # objects are sent without a body, and a warning naming the trigger is
+  # logged once per trigger.
+  max_body_size: 10485760  # 10MB
   timeout_secs: 30
   max_workers: 4
   queue_size: 256

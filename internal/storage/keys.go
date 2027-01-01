@@ -1,6 +1,9 @@
 package storage
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // KeyProblem reports why key cannot name an object, or "" when it can. Every
 // way a key enters (S3, the dashboard, Snowball, migration, replication) uses
@@ -40,6 +43,25 @@ func KeyProblem(key string) string {
 		case strings.HasPrefix(seg, ".vaults3-tmp-"):
 			return "Key must not contain a segment beginning with .vaults3-tmp-, which the server keeps for its own files"
 		}
+	}
+	return ""
+}
+
+// NewKeyProblem is KeyProblem for a key that is about to name a new object,
+// with one rule more: the key must be valid UTF-8, as on AWS. A record is
+// saved as JSON, which replaces each invalid byte with U+FFFD, so the record
+// stored under "dir/\xffx" said its key was "dir/\uFFFDx". Listings then
+// showed a key that does not exist, lifecycle and replica repair worked on
+// that other key, and a delimited listing repeated the same prefix. The rule
+// is only for new objects: one stored by an earlier version stays readable
+// and deletable under its own key, so KeyProblem, which also decides whether
+// a record's file may be deleted, does not include it.
+func NewKeyProblem(key string) string {
+	if msg := KeyProblem(key); msg != "" {
+		return msg
+	}
+	if !utf8.ValidString(key) {
+		return "Key must be valid UTF-8"
 	}
 	return ""
 }

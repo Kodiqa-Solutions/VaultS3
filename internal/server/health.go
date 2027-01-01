@@ -31,7 +31,15 @@ type storeProbe struct {
 	timeout time.Duration
 
 	mu       sync.Mutex
-	inflight chan error
+	inflight *probeFlight
+}
+
+// probeFlight is one read of the store. done is closed once err is set, so every
+// probe waiting on the read sees the same answer. A value sent on a channel
+// reached only one of them, and the others took the closed channel for success.
+type probeFlight struct {
+	done chan struct{}
+	err  error
 }
 
 func newStoreProbe(check func() error, timeout time.Duration) *storeProbe {
@@ -40,29 +48,23 @@ func newStoreProbe(check func() error, timeout time.Duration) *storeProbe {
 
 func (p *storeProbe) healthy() error {
 	p.mu.Lock()
-	ch := p.inflight
-	if ch == nil {
-		ch = make(chan error, 1)
-		p.inflight = ch
+	f := p.inflight
+	if f == nil {
+		f = &probeFlight{done: make(chan struct{})}
+		p.inflight = f
 		go func() {
-			err := p.check()
+			f.err = p.check()
 			p.mu.Lock()
 			p.inflight = nil
 			p.mu.Unlock()
-			ch <- err
-			close(ch)
+			close(f.done)
 		}()
 	}
 	p.mu.Unlock()
 
 	select {
-	case err, ok := <-ch:
-		if !ok {
-			// Another probe already took this result. The read finished, so the
-			// store answered.
-			return nil
-		}
-		return err
+	case <-f.done:
+		return f.err
 	case <-time.After(p.timeout):
 		return fmt.Errorf("metadata store did not answer within %s", p.timeout)
 	}

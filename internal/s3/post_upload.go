@@ -61,7 +61,7 @@ func (h *ObjectHandler) PostUpload(w http.ResponseWriter, r *http.Request, bucke
 	}
 	// The key comes from a form field, not the request path, so the router never
 	// saw it. "../victim/a.txt" here wrote into another bucket.
-	if msg := objectKeyProblem(key); msg != "" {
+	if msg := newObjectKeyProblem(key); msg != "" {
 		writeS3Error(w, "InvalidArgument", msg, http.StatusBadRequest)
 		return
 	}

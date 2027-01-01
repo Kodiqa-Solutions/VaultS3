@@ -64,6 +64,60 @@ ignores, so an older server reads those objects from the front correctly.
 Where a rollback is not safe the fix is the same: roll forward rather than back,
 or restore the data directory from a backup taken before the upgrade.
 
+## Upgrading to 5.0.25
+
+Nothing to migrate, and rolling back to 5.0.24 is safe: an object uploaded in parts with
+SSE-C is stored like a single SSE-C upload, which 5.0.24 reads.
+
+Changes you may notice:
+
+- An anonymous request is refused by a Deny written with `NotPrincipal`, `NotAction` or
+  `NotResource`, and policy actions match regardless of case: a wrongly cased Allow such
+  as `s3:getobject` now grants, as on AWS.
+- A website bucket with Public Access Block turned on, or with a Deny covering the
+  request, answers 403 to anonymous visitors. To publish a website, turn off
+  `BlockPublicPolicy` and `RestrictPublicBuckets`.
+- SSE-C multipart uploads need the key on every part and on CompleteMultipartUpload.
+  Old clients that do not send it on Complete (aws-cli v1, Java SDK v1 TransferManager)
+  get 400 there. An SSE-C multipart upload started before the upgrade cannot be
+  completed and must be started again.
+- `security.ip_blocklist` blocks the dashboard too. Behind a proxy that is not in
+  `server.trusted_proxies`, the dashboard sees the proxy's address.
+- `lambda.max_body_size` (default 10 MB) caps `include_body`; raise it for triggers that
+  need larger bodies.
+- Deleting a bucket can answer 409 OperationAborted while uploads into it are still
+  finishing; send it again.
+- Suspending versioning on an Object Lock bucket answers 409; a bucket already suspended
+  can be set back to Enabled.
+- Keys that are not valid UTF-8 are refused with 400 for new writes; existing ones stay
+  readable.
+- On a cluster, a write into a bucket with versioning on a follower waits for one round
+  trip to the leader.
+- The FUSE mount returns ESTALE for a file handle opened before another client
+  overwrote the file; open it again.
+- Lifecycle `Expiration` still does not apply to versioned objects in a bucket with
+  versioning Enabled; the server now logs a warning for such a rule.
+- Rare during a rolling upgrade: a version listing resumed on a newer node may show a
+  `null` version twice.
+- PutBucketPolicy answers 403 for a public policy while `BlockPublicPolicy` is on.
+  Public policies already stored stay.
+- Webhooks, queues and lambda functions for ObjectCreated also receive events for
+  dashboard uploads and rollbacks now.
+- A delete whose data file cannot be removed after its record is gone now succeeds and
+  leaves the file for `vaults3-cli storage reclaim`.
+- ListObjects V2 `start-after` that names a key inside a folder skips that folder when a
+  delimiter is used, and folders holding only deleted objects are no longer listed.
+- On a cluster, a request for a version that does not exist costs one round trip to the
+  leader, and answers 503 while no leader is reachable.
+- During a rolling upgrade, an upload committed after its bucket was deleted may be kept
+  by a 5.0.24 node and refused by a 5.0.25 node until the cluster is fully upgraded.
+- Known, as on AWS: on a sharded cluster, an upload sent within a few seconds of turning
+  versioning on can be stored without a version. Wait a few seconds after enabling
+  versioning before writing.
+- Known: through the FUSE mount, a program that keeps reading an old open handle after it
+  reported an error can get bytes of the new version if another program opened the file
+  in the meantime. Open the file again after an overwrite.
+
 ## Upgrading to 5.0.24
 
 Nothing to migrate, and rolling back to 5.0.23 is safe.

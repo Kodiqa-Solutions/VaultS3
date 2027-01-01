@@ -141,7 +141,28 @@ func ApplyDefaultRetention(store StoreAPI, meta *ObjectMeta) error {
 	if errors.Is(err, ErrShardUnavailable) {
 		return err
 	}
-	if err != nil || b == nil || b.DefaultRetentionMode == "" || b.DefaultRetentionDays <= 0 {
+	if err != nil || b == nil {
+		return nil
+	}
+	// On a cluster this node's copy can lag: a default set a moment ago through
+	// another node was missing here, and the object was recorded without the
+	// lock. Object lock needs versioning, so only a versioned bucket can have a
+	// default this copy has not seen yet, and only its writes catch up first.
+	if b.Versioning == "Enabled" || b.ObjectLockEnabled {
+		if f, ok := store.(interface{ ReadBarrier() error }); ok {
+			if err := f.ReadBarrier(); err != nil {
+				return fmt.Errorf("%w: %v", ErrShardUnavailable, err)
+			}
+			b, err = store.GetBucket(meta.Bucket)
+			if errors.Is(err, ErrShardUnavailable) {
+				return err
+			}
+			if err != nil || b == nil {
+				return nil
+			}
+		}
+	}
+	if b.DefaultRetentionMode == "" || b.DefaultRetentionDays <= 0 {
 		return nil
 	}
 	meta.RetentionMode = b.DefaultRetentionMode

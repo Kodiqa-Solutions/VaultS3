@@ -177,6 +177,17 @@ func (u *Updater) Apply(ctx context.Context, allowMajor bool) error {
 	if err := verifyChecksums(pub, checksums, sig); err != nil {
 		return err
 	}
+	// The tag the version checks above used is not signed. An older signed
+	// release attached under a higher tag would otherwise install an old binary,
+	// or one from another major version that cannot read this one's data.
+	signed, err := signedVersion(string(checksums))
+	if err != nil {
+		return err
+	}
+	sv, _ := parseVersion(signed)
+	if tv, ok := parseVersion(rel.TagName); !ok || tv != sv {
+		return fmt.Errorf("release %s carries the signed checksums of %s; refusing to install", rel.TagName, signed)
+	}
 	wantSum, err := checksumFor(string(checksums), want)
 	if err != nil {
 		return err
@@ -197,8 +208,11 @@ func (u *Updater) Apply(ctx context.Context, allowMajor bool) error {
 	}
 
 	slog.Info("self-update: verified new binary, installing and restarting", "version", rel.TagName)
-	return replaceAndRestart(bin)
+	return install(bin)
 }
+
+// install replaces the running binary. A variable so tests can stop short of it.
+var install = replaceAndRestart
 
 func (u *Updater) download(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -386,4 +400,48 @@ func verifyChecksums(pub ed25519.PublicKey, checksums, sig []byte) error {
 		return fmt.Errorf("checksum signature does not verify against the release key; refusing to install")
 	}
 	return nil
+}
+
+// signedVersion returns the version a signed checksums.txt was written for. The
+// signature covers only that file, and its archive names carry no version, so
+// the version is read from the package names release.yml lists next to them:
+// vaults3_<version>_<arch>.deb and .apk, and vaults3-<version>-<release>.<arch>.rpm.
+// Every one must name the same version.
+func signedVersion(checksums string) (string, error) {
+	found := ""
+	for _, line := range strings.Split(checksums, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		name, v := fields[1], ""
+		switch {
+		case strings.HasPrefix(name, "vaults3_") && (strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".apk")):
+			rest := strings.TrimPrefix(name, "vaults3_")
+			if i := strings.Index(rest, "_"); i > 0 {
+				v = rest[:i] // the architecture may hold an underscore (x86_64)
+			}
+		case strings.HasPrefix(name, "vaults3-") && strings.HasSuffix(name, ".rpm"):
+			rest := strings.TrimSuffix(strings.TrimPrefix(name, "vaults3-"), ".rpm")
+			if i := strings.LastIndex(rest, "."); i > 0 {
+				rest = rest[:i] // the architecture
+			}
+			if i := strings.LastIndex(rest, "-"); i > 0 {
+				v = rest[:i] // the package release
+			}
+		default:
+			continue
+		}
+		if _, ok := parseVersion(v); !ok {
+			return "", fmt.Errorf("signed checksums list a package with no readable version (%s); refusing to install", name)
+		}
+		if found != "" && found != v {
+			return "", fmt.Errorf("signed checksums name two versions (%s and %s); refusing to install", found, v)
+		}
+		found = v
+	}
+	if found == "" {
+		return "", fmt.Errorf("signed checksums name no version; refusing to install")
+	}
+	return found, nil
 }

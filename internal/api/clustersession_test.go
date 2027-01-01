@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -509,5 +511,26 @@ func TestPasswordThatIsAlsoTheClusterSecret(t *testing.T) {
 func TestAnswerOfTheOwnerMayTakeLongerForALargeFile(t *testing.T) {
 	if small, large := cluster.AnswerPatience(forwardPatience, 1<<20), cluster.AnswerPatience(forwardPatience, 20<<30); small != forwardPatience || large < time.Hour {
 		t.Errorf("small %v, 20 GB %v", small, large)
+	}
+}
+
+// TestForgedSessionsDoNotPushOutAcceptedOnes: a node cannot check the signature
+// of a session another node issued, so anyone can send made-up tokens that are
+// each refused once. Those refusals must not empty the cache of sessions a node
+// accepted, or every real user loses the grace that keeps them signed in while
+// the issuing node restarts.
+func TestForgedSessionsDoNotPushOutAcceptedOnes(t *testing.T) {
+	var p peerSessions
+	now := time.Now()
+	real := sha256.Sum256([]byte("real session"))
+	p.put(real, peerSession{user: "alice", asked: now, accepted: now})
+	for i := 0; i < 3*maxPeerSessions; i++ {
+		p.put(sha256.Sum256([]byte(fmt.Sprintf("forged %d", i))), peerSession{asked: now})
+	}
+	if got := p.get(real); got.user != "alice" {
+		t.Fatalf("accepted session was dropped by %d refusals", 3*maxPeerSessions)
+	}
+	if n := len(p.m); n > maxPeerSessions {
+		t.Fatalf("cache grew to %d entries, want at most %d", n, maxPeerSessions)
 	}
 }

@@ -263,3 +263,111 @@ func TestRetryableForwardError(t *testing.T) {
 		})
 	}
 }
+
+// hijackFirst returns a peer that counts requests and drops the connection on the
+// first one without answering, the way a holder that committed a write and then
+// crashed or was reset looks from the forwarding node.
+func hijackFirst(t *testing.T, attempts *int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt64(attempts, 1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+}
+
+// TestForwardDoesNotReplayWrittenBodilessWrite: a DELETE (or POST ?uploads, or a
+// zero length PUT) that reached the peer may already be committed when the
+// connection breaks. Sending it again would add a second delete marker or an
+// orphan upload, so the hop must fail instead of being replayed.
+func TestForwardDoesNotReplayWrittenBodilessWrite(t *testing.T) {
+	for _, method := range []string{http.MethodDelete, http.MethodPost, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			var attempts int64
+			peer := hijackFirst(t, &attempts)
+			defer peer.Close()
+
+			p := newTestProxy("self", map[string]string{"peer": hostOf(t, peer)}, nil, 1)
+			rec := httptest.NewRecorder()
+			p.ForwardRequest(rec, httptest.NewRequest(method, "/b/k", nil), "peer")
+
+			if got := atomic.LoadInt64(&attempts); got != 1 {
+				t.Fatalf("peer saw %d attempts of a %s, want 1: a written non-idempotent request must not be replayed", got, method)
+			}
+		})
+	}
+}
+
+// TestForwardWithRetryDoesNotSendWrittenDeleteToAnotherHolder is the same rule one
+// level up: after the primary holder got the DELETE, the next holder must not get
+// it too.
+func TestForwardWithRetryDoesNotSendWrittenDeleteToAnotherHolder(t *testing.T) {
+	var first, second int64
+	primary := hijackFirst(t, &first)
+	defer primary.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&second, 1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer other.Close()
+
+	ring := NewHashRing(64)
+	for _, id := range []string{"a", "b", "c"} {
+		ring.AddNode(id)
+	}
+	bucket, key := "bkt", "obj"
+	holders := ring.GetNodes(bucket, key, 2)
+	var self string
+	for _, id := range []string{"a", "b", "c"} {
+		if id != holders[0] && id != holders[1] {
+			self = id
+		}
+	}
+	p := newTestProxy(self, map[string]string{holders[0]: hostOf(t, primary), holders[1]: hostOf(t, other)}, ring, 2)
+
+	rec := httptest.NewRecorder()
+	p.ForwardWithRetry(rec, httptest.NewRequest(http.MethodDelete, "/bkt/obj", nil), bucket, key)
+	if got := atomic.LoadInt64(&first) + atomic.LoadInt64(&second); got != 1 {
+		t.Fatalf("holders saw %d DELETEs, want 1 (primary %d, other %d)", got, first, second)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("client got %d, want 503 so it decides itself whether to send the DELETE again", rec.Code)
+	}
+}
+
+// TestForwardWithRetryStillTriesNextHolderWhenDialFails keeps the failover for a
+// write whose primary holder is down: a refused connect means nothing was sent.
+func TestForwardWithRetryStillTriesNextHolderWhenDialFails(t *testing.T) {
+	var served int64
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&served, 1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer good.Close()
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadAddr := hostOf(t, dead)
+	dead.Close()
+
+	ring := NewHashRing(64)
+	for _, id := range []string{"a", "b", "c"} {
+		ring.AddNode(id)
+	}
+	holders := ring.GetNodes("bkt", "obj", 2)
+	var self string
+	for _, id := range []string{"a", "b", "c"} {
+		if id != holders[0] && id != holders[1] {
+			self = id
+		}
+	}
+	p := newTestProxy(self, map[string]string{holders[0]: deadAddr, holders[1]: hostOf(t, good)}, ring, 2)
+	rec := httptest.NewRecorder()
+	p.ForwardWithRetry(rec, httptest.NewRequest(http.MethodDelete, "/bkt/obj", nil), "bkt", "obj")
+	if rec.Code != http.StatusNoContent || atomic.LoadInt64(&served) != 1 {
+		t.Fatalf("got %d with %d served, want 204 from the surviving holder", rec.Code, served)
+	}
+}

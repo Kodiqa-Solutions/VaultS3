@@ -148,7 +148,12 @@ Rules worth knowing:
 
 Static website hosting is separate from all of this: enabling it serves every
 object in the bucket to anyone through plain GET and HEAD requests (no query
-string), by design. Do not enable it on a bucket holding anything private. S3 API
+string), by design, without a public-read policy. Do not enable it on a bucket
+holding anything private. Public Access Block (`BlockPublicPolicy` or
+`RestrictPublicBuckets`) turns the website off for anonymous visitors, and a
+bucket-policy `Deny` for everyone on `s3:GetObject` keeps the objects it names
+private (a directory request is judged by its index document). Before 5.0.25
+both were ignored and the whole bucket was served. S3 API
 calls on a website bucket still need authentication: a listing, `?versionId=`, or
 any configuration such as `?policy`. Before 5.0.0 those were answered to anyone
 as well.
@@ -426,7 +431,7 @@ requests.put(f"{API}/iam/users/alice/ip-restrictions", headers=headers,
     json={"allowedCidrs": []})
 ```
 
-Evaluation order: global blocklist (deny wins) → global allowlist → per-user allowlist. Admin keys are exempt from IP restrictions. Supports both IPv4 and IPv6 CIDR notation.
+Evaluation order: global blocklist (deny wins) → global allowlist → per-user allowlist. Admin keys are exempt from the allowlists, but the global blocklist applies to them, on the S3 API and in the dashboard (its login and OIDC endpoints included). Supports both IPv4 and IPv6 CIDR notation.
 
 
 ## Presigned Upload Restrictions

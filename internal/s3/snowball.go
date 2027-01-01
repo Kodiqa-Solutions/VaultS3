@@ -256,7 +256,7 @@ func (h *ObjectHandler) snowballEntryKey(r *http.Request, bucket string, hdr *ta
 	}
 	// The cleaned name is the key, so it is the one checked in full: checked
 	// raw, "./.vs/x" passed and was stored as .vs/x, in the version store.
-	if msg := objectKeyProblem(key); msg != "" {
+	if msg := newObjectKeyProblem(key); msg != "" {
 		return "", msg
 	}
 	// The request was authorized for the archive's own key. Every entry is a

@@ -84,6 +84,7 @@ type RealtimeEvent struct {
 // Worker handles async replication to peer VaultS3 instances.
 type Worker struct {
 	store      metadata.StoreAPI
+	objects    metadata.StoreAPI // object records; the queue stays in store
 	engine     storage.Engine
 	peers      map[string]config.ReplicationPeer
 	interval   time.Duration
@@ -108,6 +109,7 @@ func NewWorker(store metadata.StoreAPI, engine storage.Engine, cfg config.Replic
 	}
 	return &Worker{
 		store:      store,
+		objects:    store,
 		engine:     engine,
 		peers:      peers,
 		interval:   interval,
@@ -115,6 +117,16 @@ func NewWorker(store metadata.StoreAPI, engine storage.Engine, cfg config.Replic
 		batchSize:  cfg.BatchSize,
 		client:     &http.Client{Timeout: 60 * time.Second},
 		eventCh:    make(chan RealtimeEvent, 1000),
+	}
+}
+
+// SetObjectStore sets where the worker reads object records. The queue is per
+// node and lives in the local store, but with sharded metadata a node's local
+// store may hold no copy of a bucket's records, so the server passes the store
+// its handlers read objects from.
+func (w *Worker) SetObjectStore(objects metadata.StoreAPI) {
+	if objects != nil {
+		w.objects = objects
 	}
 }
 
@@ -223,7 +235,7 @@ func (w *Worker) replicatePut(peer config.ReplicationPeer, event metadata.Replic
 	// queued is skipped, since its delete event follows. Any other failure is
 	// returned so the event is retried: acking it lost the copy for good, and
 	// a read error is usually brief.
-	reader, size, err := w.engine.GetObject(event.Bucket, event.Key)
+	reader, size, err := w.openCurrent(event)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			slog.Debug("replication object not found locally, skipping", "bucket", event.Bucket, "key", event.Key)
@@ -261,6 +273,38 @@ func (w *Worker) replicatePut(peer config.ReplicationPeer, event metadata.Replic
 		return fmt.Errorf("PUT returned %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// openCurrent opens the data of the key's current version. In a bucket with
+// versioning the versions live only in the version folder, so reading the
+// plain path sent the object from before versioning was turned on (stale
+// bytes over the peer's newer copy), or found nothing and dropped the event.
+// The current record says which version to send; the newest one is what the
+// peer must end with, whatever event or retry order brought this one here.
+// A current delete marker counts as gone: its delete event replicates it.
+func (w *Worker) openCurrent(event metadata.ReplicationEvent) (storage.ReadSeekCloser, int64, error) {
+	versionID := event.VersionID
+	meta, err := w.objects.GetObjectMeta(event.Bucket, event.Key)
+	switch {
+	case errors.Is(err, metadata.ErrRecordNotFound) || (err == nil && meta == nil):
+		return nil, 0, fmt.Errorf("no record for %s/%s: %w", event.Bucket, event.Key, fs.ErrNotExist)
+	case err == nil && meta.DeleteMarker:
+		return nil, 0, fmt.Errorf("%s/%s is a delete marker: %w", event.Bucket, event.Key, fs.ErrNotExist)
+	case err == nil:
+		versionID = meta.VersionID
+	}
+	// A record that cannot be read leaves the version the event names, as
+	// before this lookup existed.
+	if versionID == "" {
+		return w.engine.GetObject(event.Bucket, event.Key)
+	}
+	reader, size, err := w.engine.GetObjectVersion(event.Bucket, event.Key, versionID)
+	if err != nil && versionID == "null" {
+		// An object from before versioning is the null version at the plain
+		// path, as the S3 handler reads it.
+		return w.engine.GetObject(event.Bucket, event.Key)
+	}
+	return reader, size, err
 }
 
 func (w *Worker) replicateDelete(peer config.ReplicationPeer, event metadata.ReplicationEvent) error {

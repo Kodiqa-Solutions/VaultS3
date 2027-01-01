@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -159,14 +160,24 @@ func takeOwnership(p string, mode ownMode, uid, gid int, owner func(os.FileInfo)
 		u, g, known := owner(fi)
 		return !known || u != uid || g != gid
 	}
-	err = filepath.WalkDir(real, func(q string, d os.DirEntry, werr error) error {
+	// The walk goes through an os.Root. The user owns this folder and can swap
+	// a subfolder for a link to /etc after it was listed: a plain walk then
+	// went into the target, and the chowns, made by path, followed the link
+	// there too. Through the root, nothing outside the folder can be opened,
+	// looked at or changed, and such a swap only fails this start.
+	root, err := os.OpenRoot(real)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	err = fs.WalkDir(root.FS(), ".", func(q string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		if q == real {
+		if q == "." {
 			return nil
 		}
-		fi, err := d.Info()
+		fi, err := root.Lstat(q)
 		if err != nil {
 			return err
 		}
@@ -180,7 +191,7 @@ func takeOwnership(p string, mode ownMode, uid, gid int, owner func(os.FileInfo)
 			return nil
 		}
 		walked = true
-		return os.Lchown(q, uid, gid)
+		return root.Lchown(q, uid, gid)
 	})
 	if err != nil {
 		return walked, err

@@ -93,6 +93,9 @@ type ObjectHandler struct {
 	// keyMgr is the per-bucket key manager, non-nil only in per-bucket mode. It
 	// answers whether a given bucket actually opted into encryption.
 	keyMgr *bucketcrypto.Manager
+	// sealProbe, set in per-bucket mode, reads from the stored blob whether one
+	// object is encrypted at rest (storage.PerBucketEngine.ObjectSealed).
+	sealProbe func(bucket, key, versionID string) (sealed, known bool)
 	// reapReplicas, if set (cluster mode), removes an object's data file from every
 	// OTHER node after a delete. Writes land on a single node, but a ring/primary
 	// change can leave an orphan copy elsewhere; without reaping it lingers on disk
@@ -197,6 +200,24 @@ func (h *ObjectHandler) sseHeaderApplies(bucket string) bool {
 		return true
 	}
 	return h.keyMgr.IsEncrypted(bucket)
+}
+
+// objectSSEHeaderApplies is sseHeaderApplies for one stored object, which GET
+// and HEAD answer for. The bucket's setting says what new writes get, not what
+// this object is: one written while the bucket had no encryption stays
+// plaintext after encryption is turned on again, and the header claimed AES256
+// for it. When the stored blob settles it, the blob wins; when it cannot (an
+// erasure coded object, data held by another node, a legacy key in play), the
+// answer stays the bucket's, as before.
+func (h *ObjectHandler) objectSSEHeaderApplies(bucket string, meta *metadata.ObjectMeta) bool {
+	if !h.sseHeaderApplies(bucket) {
+		return false
+	}
+	if !h.perBucketMode || h.sealProbe == nil || meta == nil {
+		return true
+	}
+	sealed, known := h.sealProbe(bucket, meta.Key, meta.VersionID)
+	return sealed || !known
 }
 
 // localCopyIsStale reports that the bytes this node holds are not the bytes the
@@ -700,7 +721,7 @@ func (h *ObjectHandler) stillCurrent(bucket, key string, meta *metadata.ObjectMe
 	var err error
 	switch {
 	case byVersion:
-		cur, err = h.store.GetObjectVersion(bucket, key, meta.VersionID)
+		cur, err = h.versionRecord(bucket, key, meta.VersionID)
 		if err != nil && meta.VersionID == nullVersionID {
 			// An object from before versioning is the null version, recorded
 			// only in the latest pointer.
@@ -737,6 +758,30 @@ func (h *ObjectHandler) stillCurrent(bucket, key string, meta *metadata.ObjectMe
 	return true, false
 }
 
+// versionRecord reads a version's record for a request that serves it. A
+// record this node has is used as found: a version's data is never replaced,
+// and the null version, the one replaced in place, is judged again under the
+// key's lock (stillCurrent). Only a miss is asked again, after catching up with
+// the cluster, or from the shard's leader with sharded metadata: a node that
+// had just restarted answered NoSuchVersion for an acknowledged version for
+// seconds, until it had applied the writes made while it was down. A version
+// read this way costs a round trip only when it is not found here.
+func (h *ObjectHandler) versionRecord(bucket, key, versionID string) (*metadata.ObjectMeta, error) {
+	meta, err := h.store.GetObjectVersion(bucket, key, versionID)
+	if err == nil && meta != nil {
+		return meta, nil
+	}
+	if err != nil && !isMetaNotFound(err) {
+		return nil, err
+	}
+	if !h.readsFromLeader() {
+		if _, ok := h.store.(freshReader); !ok {
+			return meta, err // a single node: its own record is the answer
+		}
+	}
+	return metadata.VersionConsistent(h.store, bucket, key, versionID)
+}
+
 // readsFromLeader reports whether this store answers a consistent read from
 // another node than its plain reads (sharded metadata).
 func (h *ObjectHandler) readsFromLeader() bool {
@@ -761,7 +806,7 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 
 	if versionID != "" {
 		// Get specific version
-		meta, err = h.store.GetObjectVersion(bucket, key, versionID)
+		meta, err = h.versionRecord(bucket, key, versionID)
 		if err != nil {
 			if metadataUnavailable(w, err) {
 				return
@@ -1057,7 +1102,7 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 		setObjectLockHeaders(w, meta)
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
-	if h.sseHeaderApplies(bucket) {
+	if h.objectSSEHeaderApplies(bucket, meta) {
 		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 	}
 
@@ -1080,12 +1125,30 @@ func (h *ObjectHandler) GetObject(w http.ResponseWriter, r *http.Request, bucket
 			writeS3Error(w, "InvalidArgument", "Invalid partNumber", http.StatusBadRequest)
 			return
 		}
+		// S3 treats an object stored in one piece as a single part, so part 1 is
+		// the whole object. Part based downloaders (the Go SDK v2 transfer
+		// manager, the Java SDK v2 multipart download) start every download
+		// with partNumber=1 to learn the parts count, and the 400 this used to
+		// answer left them unable to download any object not uploaded in parts.
 		if meta == nil || meta.PartsCount == 0 || len(meta.PartBoundaries) == 0 {
-			writeS3Error(w, "InvalidArgument", "Object is not a multipart upload", http.StatusBadRequest)
+			if partNum != 1 {
+				writeS3Error(w, "InvalidPartNumber", "The requested partnumber is not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			if size == 0 {
+				// An empty object has no byte range to name.
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", size-1, size))
+			w.WriteHeader(http.StatusPartialContent)
+			io.Copy(w, reader)
 			return
 		}
-		if partNum > meta.PartsCount {
-			writeS3Error(w, "InvalidArgument", "partNumber exceeds total parts", http.StatusBadRequest)
+		// S3 answers a part past the last one with 416 InvalidPartNumber.
+		if partNum > meta.PartsCount || partNum > len(meta.PartBoundaries) {
+			writeS3Error(w, "InvalidPartNumber", "The requested partnumber is not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
 		var partStart int64
@@ -1307,21 +1370,27 @@ func (h *ObjectHandler) deleteOneObject(bucket, key, versionID, versioning strin
 		if cur, err := h.store.GetObjectMeta(bucket, key); err == nil && cur != nil && cur.VersionID == "" && !cur.DeleteMarker {
 			preVersioning = true
 		}
-		h.engine.DeleteObjectVersion(bucket, key, "null")
+		// The records change first and the bytes go after, each only once the
+		// record naming them is gone. Removing the bytes first left, when the
+		// metadata write then failed (a shard with no leader just after a
+		// restart), a version that listed and answered HEAD while its data was
+		// gone for good. Bytes left behind by a failure are an orphan the
+		// reclaim scan deletes.
+		if err := h.store.DeleteObjectVersion(bucket, key, "null"); err != nil {
+			return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectVersion", err: err}
+		}
+		h.removeVersionData(bucket, key, "null")
+		del, err := h.writeDeleteMarker(bucket, key, "null")
+		if err != nil {
+			// A pre-versioning object is named by the latest pointer, which the
+			// marker did not replace, so its bytes stay.
+			return del, err
+		}
 		if preVersioning {
 			if err := h.engine.DeleteObject(bucket, key); err != nil && !errors.Is(err, os.ErrNotExist) {
 				slog.Warn("could not remove the data of a pre-versioning null version",
 					"bucket", bucket, "key", key, "error", err)
 			}
-		}
-		if err := h.store.DeleteObjectVersion(bucket, key, "null"); err != nil {
-			return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectVersion", err: err}
-		}
-		del, err := h.writeDeleteMarker(bucket, key, "null")
-		if err != nil {
-			return del, err
-		}
-		if preVersioning {
 			h.reapElsewhere(bucket, key, "")
 		}
 		del.Reap, del.ReapVersion = true, "null"
@@ -1358,6 +1427,15 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 	if err := h.checkObjectLock(bucket, key, versionID, bypassGovernance); err != nil {
 		return objectDeletion{}, &deleteRefused{err: err}
 	}
+	// The record goes first and the bytes after. The other way round, a
+	// metadata delete that failed (a shard with no leader just after a node
+	// restart) left the version listed and answering HEAD with its bytes gone:
+	// GET answered 404 and replica repair found no surviving copy to restore,
+	// forever. Bytes left behind by a failure are an orphan the reclaim scan
+	// deletes; a record left without its bytes is data loss.
+	if err := metadata.DeleteVersion(h.store, bucket, key, versionID); err != nil {
+		return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectVersion", err: err}
+	}
 	if versionID == nullVersionID {
 		// The null version can also be hidden behind a delete marker, in which
 		// case the latest pointer names the marker rather than the object and the
@@ -1369,10 +1447,7 @@ func (h *ObjectHandler) deleteObjectVersion(bucket, key, versionID string, bypas
 				"bucket", bucket, "key", key, "error", err)
 		}
 	}
-	h.engine.DeleteObjectVersion(bucket, key, versionID)
-	if err := metadata.DeleteVersion(h.store, bucket, key, versionID); err != nil {
-		return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectVersion", err: err}
-	}
+	h.removeVersionData(bucket, key, versionID)
 
 	// The store makes the newest surviving version current, both the version
 	// entry and the latest pointer, in the same transaction as the delete (see
@@ -1451,13 +1526,27 @@ func (h *ObjectHandler) deleteCurrentObject(bucket, key string, bypassGovernance
 			h.beforeDelete(*cur)
 		}
 	}
-	if err := h.engine.DeleteObject(bucket, key); err != nil {
-		return objectDeletion{}, err
-	}
+	// The record goes first, as for a version (deleteObjectVersion): a failed
+	// metadata delete then leaves the object whole rather than listed with its
+	// data gone. Bytes a failed engine delete leaves behind are an orphan for
+	// the reclaim scan, and the copies elsewhere are still reaped.
 	if err := h.store.DeleteObjectMeta(bucket, key); err != nil {
 		return objectDeletion{}, &deleteNotRecorded{op: "DeleteObjectMeta", err: err}
 	}
+	if err := h.engine.DeleteObject(bucket, key); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("could not remove the data of a deleted object, left for the reclaim scan",
+			"bucket", bucket, "key", key, "error", err)
+	}
 	return objectDeletion{Reap: true}, nil
+}
+
+// removeVersionData removes a version's bytes after its record went. A
+// failure only leaves an orphan behind, which the reclaim scan deletes.
+func (h *ObjectHandler) removeVersionData(bucket, key, versionID string) {
+	if err := h.engine.DeleteObjectVersion(bucket, key, versionID); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("could not remove the data of a deleted version, left for the reclaim scan",
+			"bucket", bucket, "key", key, "version", versionID, "error", err)
+	}
 }
 
 // notifyDeleted fires the four delete hooks, which every delete path shares.
@@ -1657,7 +1746,7 @@ func (h *ObjectHandler) HeadObject(w http.ResponseWriter, r *http.Request, bucke
 
 	if versionID != "" {
 		var err error
-		meta, err = h.store.GetObjectVersion(bucket, key, versionID)
+		meta, err = h.versionRecord(bucket, key, versionID)
 		if err != nil {
 			if metadataUnavailable(w, err) {
 				return
@@ -1743,7 +1832,7 @@ func (h *ObjectHandler) HeadObject(w http.ResponseWriter, r *http.Request, bucke
 	if meta.SSECustomerKeyMD5 != "" {
 		w.Header().Set(hdrSSECAlgo, "AES256")
 		w.Header().Set(hdrSSECKeyMD5, meta.SSECustomerKeyMD5)
-	} else if h.sseHeaderApplies(bucket) {
+	} else if h.objectSSEHeaderApplies(bucket, meta) {
 		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 	}
 	w.WriteHeader(http.StatusOK)
@@ -2216,21 +2305,36 @@ const nullVersionID = "null"
 // versioning was enabled always has one.
 //
 // A delete marker is never a null version, so those are skipped.
-func (h *ObjectHandler) listNullVersions(bucket, prefix, keyMarker, versionMarker string, maxKeys int) ([]metadata.ObjectMeta, bool, error) {
-	// A version-id marker only makes sense once a key marker names the key it
-	// belongs to, and "null" sorts as its own single version, so a request that
-	// resumes past a specific version has already passed the null one.
-	startAfter := keyMarker
-	if keyMarker != "" && versionMarker != "" && versionMarker != nullVersionID {
-		startAfter = keyMarker
+//
+// The null version sorts after every real version of its key, where the id
+// "null" sits in the store's index. So a page that ends on a real version of
+// the marker key has not shown that key's null version yet: it is looked up
+// on its own and returned with the rest. The last return value is the last
+// key the latest-pointer index returned, up to which the result is complete
+// when it is truncated.
+func (h *ObjectHandler) listNullVersions(bucket, prefix, keyMarker, versionMarker string, maxKeys int) ([]metadata.ObjectMeta, bool, string, error) {
+	out := make([]metadata.ObjectMeta, 0)
+	// Ids that sort after "null" were listed after the null version already.
+	if keyMarker != "" && versionMarker != "" && versionMarker < nullVersionID && strings.HasPrefix(keyMarker, prefix) {
+		m, err := h.store.GetObjectMeta(bucket, keyMarker)
+		if err != nil && !isMetaNotFound(err) {
+			return nil, false, "", err
+		}
+		if err == nil && m.VersionID == "" && !m.DeleteMarker {
+			m.VersionID = nullVersionID
+			m.IsLatest = true
+			out = append(out, *m)
+		}
 	}
 
-	latest, truncated, err := h.store.ListLatestObjects(bucket, prefix, startAfter, maxKeys)
+	latest, truncated, err := h.store.ListLatestObjects(bucket, prefix, keyMarker, maxKeys)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
-
-	out := make([]metadata.ObjectMeta, 0, len(latest))
+	last := ""
+	if len(latest) > 0 {
+		last = latest[len(latest)-1].Key
+	}
 	for _, m := range latest {
 		if m.VersionID != "" || m.DeleteMarker {
 			continue // a real version, or a marker: already covered above
@@ -2239,7 +2343,26 @@ func (h *ObjectHandler) listNullVersions(bucket, prefix, keyMarker, versionMarke
 		m.IsLatest = true
 		out = append(out, m)
 	}
-	return out, truncated, nil
+	return out, truncated, last, nil
+}
+
+// sortVersionsIndexOrder sorts versions the way the store's version index
+// does, by key and then by version id, which is the order pages resume in.
+func sortVersionsIndexOrder(versions []metadata.ObjectMeta) {
+	sort.SliceStable(versions, func(i, j int) bool {
+		if versions[i].Key != versions[j].Key {
+			return versions[i].Key < versions[j].Key
+		}
+		return versions[i].VersionID < versions[j].VersionID
+	})
+}
+
+// indexAfter reports whether a sorts after b in the store's version index.
+func indexAfter(a, b metadata.ObjectMeta) bool {
+	if a.Key != b.Key {
+		return a.Key > b.Key
+	}
+	return a.VersionID > b.VersionID
 }
 
 // sortVersionsForListing puts the merged list back into the order S3 promises:
@@ -2282,6 +2405,7 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 	}
 
 	prefix := r.URL.Query().Get("prefix")
+	delimiter := r.URL.Query().Get("delimiter")
 	keyMarker := r.URL.Query().Get("key-marker")
 	versionMarker := r.URL.Query().Get("version-id-marker")
 	maxKeysStr := r.URL.Query().Get("max-keys")
@@ -2292,45 +2416,24 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	versions, truncated, err := h.store.ListObjectVersions(bucket, prefix, keyMarker, versionMarker, maxKeys)
+	var (
+		versions  []metadata.ObjectMeta
+		prefixes  []string
+		truncated bool
+		next      *metadata.ObjectMeta
+		err       error
+	)
+	if delimiter == "" {
+		versions, truncated, next, err = h.versionPage(bucket, prefix, keyMarker, versionMarker, maxKeys)
+	} else {
+		versions, prefixes, truncated, next, err = h.versionPageDelimited(bucket, prefix, delimiter, keyMarker, versionMarker, maxKeys)
+	}
 	if err != nil {
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
 	}
-	// The store resumes from a (key, version) position in its own index order,
-	// so the next page has to start after the last entry IT returned. Within a
-	// key that order is not the newest-first order the response is sorted
-	// into, and the last entry shown can be one the store has already gone past.
-	var storeLast *metadata.ObjectMeta
-	if truncated && len(versions) > 0 {
-		last := versions[len(versions)-1]
-		storeLast = &last
-	}
-
-	// Objects written while a bucket was NOT versioned have no version record at
-	// all: they live only in the latest-pointer index with an empty VersionID.
-	// S3 still lists them here, as a version whose id is the literal "null".
-	//
-	// Returning nothing for them is not a cosmetic gap. ListObjectVersions is how
-	// tools enumerate a bucket in order to empty it, so a caller saw an empty
-	// bucket, deleted nothing, and then could not delete the bucket either. The
-	// ceph/s3-tests fixture does exactly that, which is how this was found: one
-	// undeletable bucket failed the setup of every following test.
-	nullVersions, nullTruncated, err := h.listNullVersions(bucket, prefix, keyMarker, versionMarker, maxKeys)
-	if err != nil {
-		slog.Error("internal error", "error", err)
-		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
-		return
-	}
-	metadata.MarkCurrent(h.store, versions)
-	versions = append(versions, nullVersions...)
-	truncated = truncated || nullTruncated
 	sortVersionsForListing(versions)
-	if len(versions) > maxKeys {
-		versions = versions[:maxKeys]
-		truncated = true
-	}
 
 	type xmlVersion struct {
 		Key          string `xml:"Key"`
@@ -2347,11 +2450,15 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 		IsLatest     bool   `xml:"IsLatest"`
 		LastModified string `xml:"LastModified"`
 	}
+	type xmlCommonPrefix struct {
+		Prefix string `xml:"Prefix"`
+	}
 	type xmlListVersionsResult struct {
 		XMLName         xml.Name `xml:"ListVersionsResult"`
 		Xmlns           string   `xml:"xmlns,attr"`
 		Name            string   `xml:"Name"`
 		Prefix          string   `xml:"Prefix,omitempty"`
+		Delimiter       string   `xml:"Delimiter,omitempty"`
 		KeyMarker       string   `xml:"KeyMarker"`
 		VersionIdMarker string   `xml:"VersionIdMarker"`
 		MaxKeys         int      `xml:"MaxKeys"`
@@ -2363,31 +2470,27 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 		NextVersionIdMarker string            `xml:"NextVersionIdMarker,omitempty"`
 		Versions            []xmlVersion      `xml:"Version,omitempty"`
 		DeleteMarkers       []xmlDeleteMarker `xml:"DeleteMarker,omitempty"`
+		CommonPrefixes      []xmlCommonPrefix `xml:"CommonPrefixes,omitempty"`
 	}
 
 	resp := xmlListVersionsResult{
 		Xmlns:           "http://s3.amazonaws.com/doc/2006-03-01/",
 		Name:            bucket,
 		Prefix:          prefix,
+		Delimiter:       delimiter,
 		KeyMarker:       keyMarker,
 		VersionIdMarker: versionMarker,
 		MaxKeys:         maxKeys,
 		IsTruncated:     truncated,
 	}
-	if truncated && len(versions) > 0 {
-		last := versions[len(versions)-1]
-		if storeLast != nil {
-			for _, v := range versions {
-				if v.Key == storeLast.Key && v.VersionID == storeLast.VersionID {
-					last = *storeLast
-					break
-				}
-			}
-		}
-		resp.NextKeyMarker = last.Key
-		resp.NextVersionIdMarker = last.VersionID
+	if next != nil {
+		resp.NextKeyMarker = next.Key
+		resp.NextVersionIdMarker = next.VersionID
 	}
 
+	for _, cp := range prefixes {
+		resp.CommonPrefixes = append(resp.CommonPrefixes, xmlCommonPrefix{Prefix: cp})
+	}
 	for _, v := range versions {
 		if v.DeleteMarker {
 			resp.DeleteMarkers = append(resp.DeleteMarkers, xmlDeleteMarker{
@@ -2412,32 +2515,181 @@ func (h *ObjectHandler) ListObjectVersions(w http.ResponseWriter, r *http.Reques
 	writeXML(w, http.StatusOK, resp)
 }
 
-// ListObjects handles GET /{bucket}?list-type=2.
-// listObjects returns the latest objects for a bucket. For versioned (Enabled
-// or Suspended) buckets, object data is stored under .vs/ and is invisible to
-// the storage engine's filesystem walk, so the metadata store's latest-pointer
-// index is used as the source of truth. Non-versioned buckets use the engine.
-func (h *ObjectHandler) listObjects(bucket, prefix, startAfter string, maxKeys int) ([]storage.ObjectInfo, bool, error) {
-	// All listing goes through the BoltDB metadata index (sorted keys → seek to
-	// the page, O(log n + pageSize)), regardless of versioning. Every write path
-	// updates the store, so it is the authoritative listing source — and this
-	// avoids the O(n) filesystem walk that doesn't scale to very large buckets.
-	metas, truncated, err := h.store.ListLatestObjects(bucket, prefix, startAfter, maxKeys)
+// versionPage returns one page of ListObjectVersions in the store's index
+// order, merged from the version index and the null versions, together with
+// whether more follow and the entry the next page resumes after.
+func (h *ObjectHandler) versionPage(bucket, prefix, keyMarker, versionMarker string, maxKeys int) ([]metadata.ObjectMeta, bool, *metadata.ObjectMeta, error) {
+	versions, truncated, err := h.store.ListObjectVersions(bucket, prefix, keyMarker, versionMarker, maxKeys)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
-	objects := make([]storage.ObjectInfo, 0, len(metas))
-	for _, m := range metas {
-		objects = append(objects, storage.ObjectInfo{
-			Key:          m.Key,
-			Size:         m.Size,
-			LastModified: m.LastModified,
-			ETag:         m.ETag,
-		})
+	// The store is complete only up to the last entry it returned.
+	var storeLast *metadata.ObjectMeta
+	if truncated && len(versions) > 0 {
+		last := versions[len(versions)-1]
+		storeLast = &last
 	}
-	return objects, truncated, nil
+
+	// Objects written while a bucket was NOT versioned have no version record at
+	// all: they live only in the latest-pointer index with an empty VersionID.
+	// S3 still lists them here, as a version whose id is the literal "null".
+	//
+	// Returning nothing for them is not a cosmetic gap. ListObjectVersions is how
+	// tools enumerate a bucket in order to empty it, so a caller saw an empty
+	// bucket, deleted nothing, and then could not delete the bucket either. The
+	// ceph/s3-tests fixture does exactly that, which is how this was found: one
+	// undeletable bucket failed the setup of every following test.
+	nullVersions, nullTruncated, nullLast, err := h.listNullVersions(bucket, prefix, keyMarker, versionMarker, maxKeys)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	metadata.MarkCurrent(h.store, versions)
+	versions = append(versions, nullVersions...)
+
+	// The page is cut in the store's index order, by key and then by version
+	// id, and only sorted for the response afterwards. The next page resumes
+	// from the marker in that same order: the store after (key, version), and
+	// the null versions after the key. Cutting the newest-first response order
+	// instead dropped entries that sat before the marker in index order, so
+	// they were never listed on any page. Each source is also only complete up
+	// to the last entry it returned, so nothing past that point is shown yet.
+	sortVersionsIndexOrder(versions)
+	var page []metadata.ObjectMeta
+	for _, v := range versions {
+		if storeLast != nil && indexAfter(v, *storeLast) {
+			break
+		}
+		if nullTruncated && v.Key > nullLast {
+			break
+		}
+		if len(page) == maxKeys {
+			break
+		}
+		page = append(page, v)
+	}
+	if len(page) < len(versions) {
+		truncated = true
+	}
+	truncated = truncated || nullTruncated
+	var next *metadata.ObjectMeta
+	if truncated {
+		if len(page) > 0 {
+			last := page[len(page)-1]
+			next = &last
+		} else if nullTruncated {
+			// Every entry of this page lay past the end of the null source,
+			// whose keys up to nullLast were all versioned. Nothing before the
+			// end of that key is left to show, so the next page starts there.
+			next = &metadata.ObjectMeta{Key: nullLast, VersionID: nullVersionID}
+		}
+	}
+	return page, truncated, next, nil
 }
 
+// delimitedPrefix returns the common prefix key rolls up into under prefix
+// and delimiter, or "" when the key is listed on its own.
+func delimitedPrefix(key, prefix, delimiter string) string {
+	if delimiter == "" || !strings.HasPrefix(key, prefix) {
+		return ""
+	}
+	rel := key[len(prefix):]
+	if idx := strings.Index(rel, delimiter); idx >= 0 {
+		return prefix + rel[:idx+len(delimiter)]
+	}
+	return ""
+}
+
+// afterPrefix is a key marker that sorts after every key under the common
+// prefix cp and before the next key outside it. Keys are UTF-8, which never
+// contains the byte 0xff.
+func afterPrefix(cp string) string { return cp + "\xff" }
+
+// versionPageDelimited is ListObjectVersions with a delimiter: versions whose
+// key holds the delimiter after the prefix are rolled up into one common
+// prefix, which counts as one entry towards max-keys the way S3 counts it.
+//
+// It walks the same pages a client paging without a delimiter would, and once
+// a common prefix is emitted it resumes after the whole prefix, so a prefix
+// with more versions than max-keys is reported once and the listing goes on
+// past it. A key marker that is a common prefix, or lies inside one, resumes
+// after that whole prefix too: that is the NextKeyMarker this returns when a
+// page ends on a prefix, and S3 skips the rolled-up prefix for it as well.
+// The delimiter used to be ignored altogether, so every version under every
+// folder came back flat and no CommonPrefixes were sent.
+func (h *ObjectHandler) versionPageDelimited(bucket, prefix, delimiter, keyMarker, versionMarker string, maxKeys int) ([]metadata.ObjectMeta, []string, bool, *metadata.ObjectMeta, error) {
+	km, vm := keyMarker, versionMarker
+	if cp := delimitedPrefix(km, prefix, delimiter); cp != "" {
+		km, vm = afterPrefix(cp), ""
+	}
+	var (
+		versions []metadata.ObjectMeta
+		prefixes []string
+		next     *metadata.ObjectMeta
+	)
+	// The batch is one larger than what is still missing, so a full page
+	// knows whether anything follows it. A batch is complete up to its last
+	// entry, so after a roll-up the rest of it is used: entries still inside
+	// the prefix are skipped and the next one is listed from the same batch.
+	// Only a batch that ends inside a prefix makes the next read start past
+	// it. Reading again for every rolled-up prefix cost two store reads per
+	// folder, two leader round trips each on sharded metadata.
+	//
+	// A batch spent entirely inside one prefix means a big folder, and the
+	// read after it stays small, so a folder of big folders costs a short
+	// read per folder rather than a full page each.
+	inPrefix := "" // the prefix the last entry seen rolled up into
+	spentInOne := false
+	for {
+		want := maxKeys - len(versions) - len(prefixes) + 1
+		if spentInOne && want > 32 {
+			want = 32
+		}
+		page, more, pageNext, err := h.versionPage(bucket, prefix, km, vm, want)
+		if err != nil {
+			return nil, nil, false, nil, err
+		}
+		spentInOne = len(page) > 0
+		firstPrefix := ""
+		for i, v := range page {
+			cp := delimitedPrefix(v.Key, prefix, delimiter)
+			if i == 0 {
+				firstPrefix = cp
+			}
+			if cp == "" || cp != firstPrefix {
+				spentInOne = false
+			}
+			if cp != "" && cp == inPrefix {
+				continue // inside the prefix just rolled up
+			}
+			if len(versions)+len(prefixes) == maxKeys {
+				return versions, prefixes, true, next, nil
+			}
+			if cp != "" {
+				prefixes = append(prefixes, cp)
+				next = &metadata.ObjectMeta{Key: cp}
+				km, vm = afterPrefix(cp), ""
+				inPrefix = cp
+				continue
+			}
+			inPrefix = ""
+			versions = append(versions, v)
+			last := v
+			next = &last
+			km, vm = v.Key, v.VersionID
+		}
+		if !more {
+			return versions, prefixes, false, nil, nil
+		}
+		if len(page) == 0 {
+			if pageNext == nil {
+				return versions, prefixes, false, nil, nil
+			}
+			km, vm = pageNext.Key, pageNext.VersionID
+		}
+	}
+}
+
+// ListObjects handles GET /{bucket}?list-type=2.
 func (h *ObjectHandler) ListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
@@ -2465,6 +2717,13 @@ func (h *ObjectHandler) ListObjects(w http.ResponseWriter, r *http.Request, buck
 		if dec, err := base64.StdEncoding.DecodeString(contToken); err == nil {
 			effectiveStart = string(dec)
 		}
+	}
+	// A start-after inside a common prefix skips that whole prefix, as S3
+	// does: keys after it would only roll up into a prefix that sorts before
+	// it. This also covers a metadata shard still on 5.0.24, which would list
+	// the prefix again.
+	if cp := delimitedPrefix(effectiveStart, prefix, delimiter); cp != "" {
+		effectiveStart = afterPrefix(cp)
 	}
 
 	// A delimiter collapses keys sharing the next path segment into CommonPrefixes
@@ -2565,8 +2824,25 @@ func (h *ObjectHandler) ListObjectsV1(w http.ResponseWriter, r *http.Request, bu
 		}
 	}
 
-	// V1 uses marker as start-after
-	objects, truncated, err := h.listObjects(bucket, prefix, marker, maxKeys)
+	// V1 uses marker as start-after. The listing goes through the same
+	// delimited store walk as V2, which counts a common prefix as one entry
+	// towards max-keys and resumes after the whole prefix. Rolling up a raw
+	// page of keys here instead meant a prefix holding more than max-keys keys
+	// filled every page on its own: the page came back truncated with no
+	// NextMarker (there were no Contents to take it from), the same prefix came
+	// back for any marker, and no key after it was ever listed. rclone fails
+	// on such a page and boto3's paginator silently stops.
+	//
+	// A marker that is a common prefix, or a key inside one, resumes after the
+	// whole prefix. The store skips such a prefix too, but a metadata shard
+	// still on 5.0.24 during a rolling upgrade does not, and it would hand the
+	// same prefix back for ever; asking it to start past the prefix works on
+	// both.
+	start := marker
+	if cp := delimitedPrefix(marker, prefix, delimiter); cp != "" {
+		start = afterPrefix(cp)
+	}
+	metas, commonPrefixes, truncated, _, err := h.store.ListLatestObjectsDelimited(bucket, prefix, delimiter, start, maxKeys)
 	if err != nil {
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
@@ -2607,40 +2883,30 @@ func (h *ObjectHandler) ListObjectsV1(w http.ResponseWriter, r *http.Request, bu
 		IsTruncated: truncated,
 	}
 
-	if delimiter != "" {
-		seen := make(map[string]bool)
-		for _, obj := range objects {
-			rel := strings.TrimPrefix(obj.Key, prefix)
-			if idx := strings.Index(rel, delimiter); idx >= 0 {
-				cp := prefix + rel[:idx+len(delimiter)]
-				if !seen[cp] {
-					seen[cp] = true
-					resp.CommonPrefixes = append(resp.CommonPrefixes, xmlCommonPrefix{Prefix: cp})
-				}
-			} else {
-				resp.Contents = append(resp.Contents, xmlContent{
-					Key:          obj.Key,
-					LastModified: time.Unix(obj.LastModified, 0).UTC().Format(time.RFC3339),
-					ETag:         metadata.QuoteETag(obj.ETag),
-					Size:         obj.Size,
-					StorageClass: "STANDARD",
-				})
-			}
-		}
-	} else {
-		for _, obj := range objects {
-			resp.Contents = append(resp.Contents, xmlContent{
-				Key:          obj.Key,
-				LastModified: time.Unix(obj.LastModified, 0).UTC().Format(time.RFC3339),
-				ETag:         metadata.QuoteETag(obj.ETag),
-				Size:         obj.Size,
-				StorageClass: "STANDARD",
-			})
-		}
+	for _, m := range metas {
+		resp.Contents = append(resp.Contents, xmlContent{
+			Key:          m.Key,
+			LastModified: time.Unix(m.LastModified, 0).UTC().Format(time.RFC3339),
+			ETag:         metadata.QuoteETag(m.ETag),
+			Size:         m.Size,
+			StorageClass: "STANDARD",
+		})
+	}
+	for _, cp := range commonPrefixes {
+		resp.CommonPrefixes = append(resp.CommonPrefixes, xmlCommonPrefix{Prefix: cp.Prefix})
 	}
 
-	if truncated && len(resp.Contents) > 0 {
-		resp.NextMarker = resp.Contents[len(resp.Contents)-1].Key
+	// NextMarker is the last key or common prefix of the page, whichever sorts
+	// later, as S3 defines it. Sent back as the marker, a common prefix skips
+	// everything under it. It used to come from Contents only, so a page of
+	// common prefixes had none.
+	if truncated {
+		if n := len(resp.Contents); n > 0 {
+			resp.NextMarker = resp.Contents[n-1].Key
+		}
+		if n := len(resp.CommonPrefixes); n > 0 && resp.CommonPrefixes[n-1].Prefix > resp.NextMarker {
+			resp.NextMarker = resp.CommonPrefixes[n-1].Prefix
+		}
 	}
 
 	writeXML(w, http.StatusOK, resp)
@@ -2657,7 +2923,7 @@ func (h *ObjectHandler) GetObjectAttributes(w http.ResponseWriter, r *http.Reque
 	var meta *metadata.ObjectMeta
 	var err error
 	if versionID != "" {
-		meta, err = h.store.GetObjectVersion(bucket, key, versionID)
+		meta, err = h.versionRecord(bucket, key, versionID)
 	} else {
 		meta, err = h.store.GetObjectMeta(bucket, key)
 	}

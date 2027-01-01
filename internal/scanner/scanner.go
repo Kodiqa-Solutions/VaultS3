@@ -408,20 +408,24 @@ func (s *Scanner) currentRecord(job ScanJob) (*metadata.ObjectMeta, error) {
 
 // remove deletes exactly this object or version.
 func (s *Scanner) remove(m *metadata.ObjectMeta) error {
+	// The record goes first and the bytes after: a failed metadata delete
+	// then leaves the object as it was instead of listed with its data gone.
+	// Bytes a failed engine delete leaves behind are an orphan for the
+	// reclaim scan; the copy in quarantine is already made.
 	if m.VersionID == "" {
-		if err := s.engine.DeleteObject(m.Bucket, m.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
 		if err := s.store.DeleteObjectMeta(m.Bucket, m.Key); err != nil {
 			return err
 		}
-	} else {
-		err := s.engine.DeleteObjectVersion(m.Bucket, m.Key, m.VersionID)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if err := s.engine.DeleteObject(m.Bucket, m.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("scanner quarantine: could not remove the original's data, left for the reclaim scan", "bucket", m.Bucket, "key", m.Key, "error", err)
 		}
+	} else {
 		if err := metadata.DeleteVersion(s.store, m.Bucket, m.Key, m.VersionID); err != nil {
 			return err
+		}
+		err := s.engine.DeleteObjectVersion(m.Bucket, m.Key, m.VersionID)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("scanner quarantine: could not remove the original's data, left for the reclaim scan", "bucket", m.Bucket, "key", m.Key, "version", m.VersionID, "error", err)
 		}
 	}
 	if s.reap != nil {

@@ -44,6 +44,23 @@ func (h *ObjectHandler) CreateMultipartUpload(w http.ResponseWriter, r *http.Req
 		writeReqError(w, re)
 		return
 	}
+
+	// SSE-C used to be ignored here, so a large upload with a customer key was
+	// stored without it and read back by anyone, with or without the key. The
+	// key's MD5 is now recorded and the completed object sealed with the key.
+	ssecKey, ssecErr := parseSSECHeaders(r)
+	if ssecErr != nil {
+		writeS3Error(w, "InvalidArgument", ssecErr.Error(), http.StatusBadRequest)
+		return
+	}
+	if ssecKey != nil {
+		// Refused now, as a single PUT is, rather than at completion after
+		// every part has been sent.
+		if v, _ := h.store.GetBucketVersioning(bucket); v == "Enabled" || v == "Suspended" {
+			writeS3Error(w, "NotImplemented", "SSE-C is not yet supported on versioned buckets", http.StatusNotImplemented)
+			return
+		}
+	}
 	uploadID := generateUploadID()
 
 	ct := r.Header.Get("Content-Type")
@@ -69,6 +86,9 @@ func (h *ObjectHandler) CreateMultipartUpload(w http.ResponseWriter, r *http.Req
 		LockMode:           r.Header.Get("X-Amz-Object-Lock-Mode"),
 		LockRetainUntil:    r.Header.Get("X-Amz-Object-Lock-Retain-Until-Date"),
 		LockLegalHold:      r.Header.Get("X-Amz-Object-Lock-Legal-Hold"),
+	}
+	if ssecKey != nil {
+		upload.SSECustomerKeyMD5 = ssecKey.keyMD5
 	}
 
 	// The folder first. The other way round, a failure here left a recorded
@@ -100,7 +120,7 @@ func (h *ObjectHandler) CreateMultipartUpload(w http.ResponseWriter, r *http.Req
 		UploadId string   `xml:"UploadId"`
 	}
 
-	h.setSSEHeader(w, bucket)
+	h.setUploadSSEHeaders(w, bucket, &upload)
 	writeXML(w, http.StatusOK, initResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
 		Bucket:   bucket,
@@ -139,6 +159,44 @@ func (h *ObjectHandler) requireUpload(w http.ResponseWriter, r *http.Request, up
 	return nil, false
 }
 
+// uploadSSECKey checks the SSE-C headers of a part or completion request
+// against the key its upload was started with, and returns that key, or nil for
+// an upload without one. A key on an upload started without one is refused as
+// well: the object would not be sealed with it, so accepting it would tell the
+// client its data is protected when it is not. The error has been written when
+// ok is false.
+func uploadSSECKey(w http.ResponseWriter, r *http.Request, upload *metadata.MultipartUpload) (*sseCustomerKey, bool) {
+	k, err := parseSSECHeaders(r)
+	if err != nil {
+		writeS3Error(w, "InvalidArgument", err.Error(), http.StatusBadRequest)
+		return nil, false
+	}
+	switch {
+	case upload.SSECustomerKeyMD5 == "" && k != nil:
+		writeS3Error(w, "InvalidRequest", "The multipart upload was not initiated with SSE-C, so its requests must not carry a customer key", http.StatusBadRequest)
+		return nil, false
+	case upload.SSECustomerKeyMD5 != "" && k == nil:
+		writeS3Error(w, "InvalidRequest", "The multipart upload was initiated with SSE-C, so the customer key is required", http.StatusBadRequest)
+		return nil, false
+	case k != nil && k.keyMD5 != upload.SSECustomerKeyMD5:
+		writeS3Error(w, "InvalidArgument", "The customer key does not match the one the multipart upload was initiated with", http.StatusBadRequest)
+		return nil, false
+	}
+	return k, true
+}
+
+// setUploadSSEHeaders answers an upload request with the encryption that the
+// completed object gets: the customer key's MD5 for SSE-C, else the server
+// side header when the bucket is encrypted at rest.
+func (h *ObjectHandler) setUploadSSEHeaders(w http.ResponseWriter, bucket string, upload *metadata.MultipartUpload) {
+	if upload.SSECustomerKeyMD5 != "" {
+		w.Header().Set(hdrSSECAlgo, "AES256")
+		w.Header().Set(hdrSSECKeyMD5, upload.SSECustomerKeyMD5)
+		return
+	}
+	h.setSSEHeader(w, bucket)
+}
+
 // forwardToUploadHolder sends a request for a multipart upload this node has
 // no record of to the node that holds it, and reports whether it did. Called
 // by the router before the request body is decoded or checked, so the holder
@@ -166,7 +224,11 @@ func lockUpload(uploadID string) func() {
 
 // UploadPart handles PUT /{bucket}/{key}?partNumber=N&uploadId=X.
 func (h *ObjectHandler) UploadPart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
-	if _, ok := h.requireUpload(w, r, uploadID, bucket, key); !ok {
+	upload, ok := h.requireUpload(w, r, uploadID, bucket, key)
+	if !ok {
+		return
+	}
+	if _, ok := uploadSSECKey(w, r, upload); !ok {
 		return
 	}
 
@@ -227,7 +289,12 @@ func (h *ObjectHandler) UploadPart(w http.ResponseWriter, r *http.Request, bucke
 	setChecksumHeaders(w, &metadata.ObjectMeta{ChecksumSHA256: digests.sums.SHA256, ChecksumCRC32: digests.sums.CRC32,
 		ChecksumCRC32C: digests.sums.CRC32C, ChecksumSHA1: digests.sums.SHA1, ChecksumCRC64NVME: digests.sums.CRC64NVME})
 	// No x-amz-server-side-encryption here: a part is stored as sent until
-	// the upload completes, and only the completed object is encrypted.
+	// the upload completes, and only the completed object is encrypted. A
+	// customer key is echoed, as S3 does, once it has been checked.
+	if upload.SSECustomerKeyMD5 != "" {
+		w.Header().Set(hdrSSECAlgo, "AES256")
+		w.Header().Set(hdrSSECKeyMD5, upload.SSECustomerKeyMD5)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -397,6 +464,12 @@ func (h *ObjectHandler) CompleteMultipartUpload(w http.ResponseWriter, r *http.R
 		writeS3Error(w, "NoSuchUpload", "Upload not found", http.StatusNotFound)
 		return
 	}
+	// The parts are kept as sent, so an SSE-C upload is sealed here and needs
+	// its key once more. S3 SDKs send it on the completion for this reason.
+	ssecKey, ok := uploadSSECKey(w, r, upload)
+	if !ok {
+		return
+	}
 
 	type completeRequest struct {
 		XMLName xml.Name       `xml:"CompleteMultipartUpload"`
@@ -553,6 +626,7 @@ func (h *ObjectHandler) CompleteMultipartUpload(w http.ResponseWriter, r *http.R
 			WebsiteRedirect:    upload.WebsiteRedirect,
 		},
 		etag:             etag,
+		ssec:             ssecKey,
 		bypassGovernance: h.governanceBypass(r, bucket, key),
 		lockFrom:         uploadLockRequest(upload),
 		precondition:     h.putPrecondition(r, bucket, key),
@@ -586,7 +660,7 @@ func (h *ObjectHandler) CompleteMultipartUpload(w http.ResponseWriter, r *http.R
 	if meta.VersionID != "" {
 		w.Header().Set("X-Amz-Version-Id", meta.VersionID)
 	}
-	h.setSSEHeader(w, bucket)
+	h.setUploadSSEHeaders(w, bucket, upload)
 	writeXML(w, http.StatusOK, completeResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
 		Location: objectLocation(bucket, key),
@@ -621,7 +695,13 @@ func (h *ObjectHandler) multipartDir(uploadID string) string {
 
 // UploadPartCopy handles PUT /{bucket}/{key}?partNumber=N&uploadId=X with X-Amz-Copy-Source.
 func (h *ObjectHandler) UploadPartCopy(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
-	if _, ok := h.requireUpload(w, r, uploadID, bucket, key); !ok {
+	upload, ok := h.requireUpload(w, r, uploadID, bucket, key)
+	if !ok {
+		return
+	}
+	// The destination key, in the plain SSE-C headers. The source's key, if it
+	// has one, comes in the copy-source headers and is checked by openCopySource.
+	if _, ok := uploadSSECKey(w, r, upload); !ok {
 		return
 	}
 
@@ -717,6 +797,10 @@ func (h *ObjectHandler) UploadPartCopy(w http.ResponseWriter, r *http.Request, b
 	}
 	// No x-amz-server-side-encryption, as for UploadPart: the part is not
 	// encrypted until the upload completes.
+	if upload.SSECustomerKeyMD5 != "" {
+		w.Header().Set(hdrSSECAlgo, "AES256")
+		w.Header().Set(hdrSSECKeyMD5, upload.SSECustomerKeyMD5)
+	}
 	writeXML(w, http.StatusOK, copyPartResult{
 		ETag:         metadata.QuoteETag(etag),
 		LastModified: now.Format(time.RFC3339),

@@ -129,6 +129,11 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 		// default retention that cannot be read.
 		if _, err := h.store.GetBucket(o.bucket); errors.Is(err, metadata.ErrShardUnavailable) {
 			return &reqError{"ServiceUnavailable", "The bucket's settings could not be read, please retry", http.StatusServiceUnavailable}
+		} else if err != nil && !h.store.BucketExists(o.bucket) {
+			// Deleted while the body was arriving. Asked again under the commit
+			// lock, which a bucket delete waits for: the object is not put in
+			// place, so neither its file nor its record outlives the bucket.
+			return &reqError{"NoSuchBucket", "The specified bucket does not exist", http.StatusNotFound}
 		}
 		if o.precondition != nil {
 			if err := o.precondition(); err != nil {
@@ -290,11 +295,36 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 		return metadata.ObjectMeta{}, &metaWriteError{"read the default retention", err}
 	}
 
+	// On a cluster the bucket can be deleted through another node after the
+	// final check above. The metadata store then refuses the record, or undoes
+	// it, and the write is answered as one into a bucket that does not exist.
+	// It used to be answered 200 and the object was lost with the bucket. The
+	// file just stored belongs to nothing, so it goes too.
+	bucketGone := func(err error) error {
+		if !metadata.IsNoSuchBucket(err) {
+			return nil
+		}
+		var derr error
+		if versionID != "" {
+			derr = h.engine.DeleteObjectVersion(o.bucket, o.key, versionID)
+		} else {
+			derr = h.engine.DeleteObject(o.bucket, o.key)
+		}
+		if derr != nil {
+			slog.Warn("could not remove the data of a write into a bucket deleted meanwhile",
+				"bucket", o.bucket, "key", o.key, "error", derr)
+		}
+		return &reqError{"NoSuchBucket", "The specified bucket does not exist", http.StatusNotFound}
+	}
+
 	if !versioned {
 		if h.beforeDelete != nil { // active-active
 			metadata.CarryClock(h.store, &meta)
 		}
 		if err := h.store.PutObjectMeta(meta); err != nil {
+			if re := bucketGone(err); re != nil {
+				return metadata.ObjectMeta{}, re
+			}
 			return metadata.ObjectMeta{}, &metaWriteError{"PutObjectMeta", err}
 		}
 		if h.replicatePlacement != nil {
@@ -307,14 +337,23 @@ func (h *ObjectHandler) writeObject(o newObject) (metadata.ObjectMeta, error) {
 	meta.IsLatest = true
 	replacedPlain, err := h.demoteCurrent(o.bucket, o.key, versionID)
 	if err != nil {
+		if re := bucketGone(err); re != nil {
+			return metadata.ObjectMeta{}, re
+		}
 		// Losing this write would leave two versions both claiming to be
 		// latest, so the request fails rather than half-applying.
 		return metadata.ObjectMeta{}, &metaWriteError{"demote previous version", err}
 	}
 	if err := h.store.PutObjectVersion(meta); err != nil {
+		if re := bucketGone(err); re != nil {
+			return metadata.ObjectMeta{}, re
+		}
 		return metadata.ObjectMeta{}, &metaWriteError{"PutObjectVersion", err}
 	}
 	if err := h.store.PutObjectMeta(meta); err != nil { // update "latest pointer"
+		if re := bucketGone(err); re != nil {
+			return metadata.ObjectMeta{}, re
+		}
 		return metadata.ObjectMeta{}, &metaWriteError{"PutObjectMeta", err}
 	}
 	// A version is copied to the other nodes of its replica set like an

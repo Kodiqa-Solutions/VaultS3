@@ -21,3 +21,26 @@ func TestKeyProblem(t *testing.T) {
 		}
 	}
 }
+
+// Regression (5.0.24 full review): a record is saved as JSON, which changed a
+// key with invalid UTF-8, so a new object must not get one. KeyProblem itself
+// keeps accepting it: it also decides whether a stored record's file may be
+// deleted, and such an object stored before must stay deletable.
+func TestNewKeyProblemRefusesInvalidUTF8(t *testing.T) {
+	for _, k := range []string{"dir/\xffx", "\xc3", "a/\xed\xa0\x80"} {
+		if NewKeyProblem(k) == "" {
+			t.Errorf("%q accepted for a new object", k)
+		}
+		if msg := KeyProblem(k); msg != "" {
+			t.Errorf("%q refused for a stored object: %s", k, msg)
+		}
+	}
+	for _, k := range []string{"a", "é/日", "a/"} {
+		if msg := NewKeyProblem(k); msg != "" {
+			t.Errorf("%q refused: %s", k, msg)
+		}
+	}
+	if NewKeyProblem("../x") == "" {
+		t.Error("NewKeyProblem skips the KeyProblem rules")
+	}
+}

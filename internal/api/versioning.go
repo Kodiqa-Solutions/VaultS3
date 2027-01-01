@@ -265,9 +265,7 @@ func (h *APIHandler) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.copyToReplicas(req.Bucket, req.Key, newVersionID, etag, written)
-	if h.onReplication != nil {
-		h.onReplication("s3:ObjectCreated:Put", req.Bucket, req.Key, written, etag, newVersionID)
-	}
+	h.objectCreated(req.Bucket, req.Key, written, etag, newVersionID)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":    "rolled back",

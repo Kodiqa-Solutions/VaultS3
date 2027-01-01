@@ -29,6 +29,19 @@ func (h *APIHandler) handlePutBucketVersioning(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "versioning must be 'Enabled' or 'Suspended'")
 		return
 	}
+	// Object Lock needs versioning, as on S3: a suspended lock bucket let a
+	// plain delete destroy unlocked objects the owner had asked to keep.
+	if req.Versioning == "Suspended" {
+		info, err := h.store.GetBucket(bucket)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if info.ObjectLockEnabled {
+			writeError(w, http.StatusConflict, "versioning cannot be suspended on a bucket with Object Lock")
+			return
+		}
+	}
 	if err := h.store.SetBucketVersioning(bucket, req.Versioning); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

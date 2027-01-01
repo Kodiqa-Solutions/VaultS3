@@ -17,6 +17,15 @@ import (
 // errIsDirectory is a read of a key whose path is a folder of other keys.
 var errIsDirectory = errors.New("object is a directory")
 
+// errVersionIsFolder is a read of a version whose path is a folder of other
+// keys' versions. The version folder of "x/null" is the path of the null
+// version of "x", and so is that of "x/<id>" for version <id> of "x". The
+// folder used to be opened as the version: a read of the null version failed
+// with a 500 instead of falling back to the plain object, and a check for a
+// null version file found one. It is no version of this key, so it reads as
+// missing.
+var errVersionIsFolder = fmt.Errorf("version is a folder of other keys' versions: %w", os.ErrNotExist)
+
 // FileSystem implements Engine using the local filesystem.
 type FileSystem struct {
 	dataDir string
@@ -219,6 +228,16 @@ func IsSafeBucketName(name string) bool {
 	// filepath.Clean collapses "a/.." to "."; anything that does not survive
 	// cleaning as itself is not a single plain path segment.
 	return filepath.Clean(name) == name
+}
+
+// IsReservedBucketName reports a name that starts with '.' or '_'. The engines
+// keep their own folders under the data directory with such names (_volumes,
+// .multipart, .vaults3-replica-staging, .erasure-spill), and the S3 naming rule
+// never allows one. A bucket of that name taken from somewhere else, a migration
+// source or a replication peer, wrote its objects over those folders: a key
+// "index.db" in a bucket "_volumes" replaced the index of every packed object.
+func IsReservedBucketName(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
 }
 
 // containedPath joins segments under the data directory and reports whether the
@@ -560,6 +579,9 @@ func (fs *FileSystem) GetObjectVersion(bucket, key, versionID string) (ReadSeekC
 	if err != nil {
 		return nil, 0, fmt.Errorf("stat version: %w", err)
 	}
+	if info.IsDir() {
+		return nil, 0, errVersionIsFolder
+	}
 
 	f, err := os.Open(vPath)
 	if err != nil {
@@ -574,6 +596,9 @@ func (fs *FileSystem) DeleteObjectVersion(bucket, key, versionID string) error {
 		return nil
 	}
 	vPath := fs.versionPath(bucket, key, versionID)
+	if fi, err := os.Lstat(vPath); err == nil && fi.IsDir() {
+		return nil // the versions of other keys (see errVersionIsFolder), none of this one
+	}
 	oldSize, existed := regularSize(vPath)
 	err := os.Remove(vPath)
 	if err != nil && !os.IsNotExist(err) {

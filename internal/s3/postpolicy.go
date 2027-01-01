@@ -689,7 +689,7 @@ func (h *ObjectHandler) storePolicyUpload(w http.ResponseWriter, r *http.Request
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
 	}
-	if msg := objectKeyProblem(up.key); msg != "" {
+	if msg := newObjectKeyProblem(up.key); msg != "" {
 		writeS3Error(w, "InvalidArgument", msg, http.StatusBadRequest)
 		return
 	}

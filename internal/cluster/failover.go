@@ -171,12 +171,22 @@ func (f *FailoverProxy) ForwardWithRetry(w http.ResponseWriter, r *http.Request,
 		r.Body = body
 	}
 	for _, node := range f.forwardCandidates(bucket, key, target) {
-		if f.forwardOnce(w, r, node) {
+		served, err := f.forwardHop(w, r, node)
+		if served {
 			return true
 		}
 		if body != nil && body.read.Load() > 0 {
 			slog.Error("proxy: hop failed after reading part of the request body, not retrying on another holder",
 				"bucket", bucket, "key", key, "node", node, "body_bytes_sent", body.read.Load())
+			WriteUnavailable(w)
+			return true
+		}
+		// A bodiless write the holder may already have applied must not be
+		// applied a second time by the next holder. err is nil when the node is
+		// unknown, which means nothing was sent.
+		if err != nil && !safeToReplay(r, err, false) {
+			slog.Error("proxy: hop failed after the request may have reached the holder, not retrying on another holder",
+				"bucket", bucket, "key", key, "node", node, "method", r.Method, "error", err)
 			WriteUnavailable(w)
 			return true
 		}

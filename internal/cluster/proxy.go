@@ -256,13 +256,21 @@ func WriteUnavailable(w http.ResponseWriter) {
 // another node instead of failing the request (issue #42). Nothing is written to w
 // on a false return.
 func (p *Proxy) forwardOnce(w http.ResponseWriter, r *http.Request, targetNodeID string) bool {
+	served, _ := p.forwardHop(w, r, targetNodeID)
+	return served
+}
+
+// forwardHop is forwardOnce that also returns the hop's error when it was not
+// served, so the caller can tell a failed connect from a request that may have
+// reached the peer. The error is nil when the node is unknown.
+func (p *Proxy) forwardHop(w http.ResponseWriter, r *http.Request, targetNodeID string) (bool, error) {
 	p.mu.RLock()
 	addr, ok := p.nodeAddrs[targetNodeID]
 	p.mu.RUnlock()
 
 	if !ok {
 		slog.Warn("proxy: unknown target node", "node_id", targetNodeID)
-		return false
+		return false, nil
 	}
 
 	proxy := p.getOrCreateProxy(targetNodeID, addr)
@@ -294,9 +302,9 @@ func (p *Proxy) forwardOnce(w http.ResponseWriter, r *http.Request, targetNodeID
 		slog.Warn("proxy: upstream hop failed before any response",
 			"target", targetNodeID, "addr", addr, "method", r.Method,
 			"path", r.URL.Path, "error", outcome.err)
-		return false
+		return false, outcome.err
 	}
-	return true
+	return true, nil
 }
 
 // forwardOutcomeKey / forwardOutcome carry a failed hop's error back to

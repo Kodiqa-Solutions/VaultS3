@@ -209,24 +209,24 @@ func TestBlockCacheLRUEviction(t *testing.T) {
 	c := NewBlockCache(250)
 	block := func(b byte) []byte { return bytes.Repeat([]byte{b}, 100) }
 
-	c.Put("b", "k", 0, block('a'))
-	c.Put("b", "k", 1, block('b'))
+	c.Put("b", "k", "", 0, block('a'))
+	c.Put("b", "k", "", 1, block('b'))
 	// Touch block 0 so block 1 becomes the LRU victim.
-	if c.Get("b", "k", 0) == nil {
+	if c.Get("b", "k", "", 0) == nil {
 		t.Fatal("block 0 should be cached")
 	}
-	c.Put("b", "k", 2, block('c')) // exceeds budget → evicts LRU (block 1)
+	c.Put("b", "k", "", 2, block('c')) // exceeds budget → evicts LRU (block 1)
 
-	if c.Get("b", "k", 1) != nil {
+	if c.Get("b", "k", "", 1) != nil {
 		t.Fatal("block 1 should have been evicted as LRU")
 	}
-	if c.Get("b", "k", 0) == nil || c.Get("b", "k", 2) == nil {
+	if c.Get("b", "k", "", 0) == nil || c.Get("b", "k", "", 2) == nil {
 		t.Fatal("most-recently-used blocks should survive eviction")
 	}
 
 	// Invalidate drops everything for the object.
 	c.Invalidate("b", "k")
-	if c.Get("b", "k", 0) != nil || c.Get("b", "k", 2) != nil {
+	if c.Get("b", "k", "", 0) != nil || c.Get("b", "k", "", 2) != nil {
 		t.Fatal("Invalidate should remove all blocks for the object")
 	}
 }
@@ -234,20 +234,20 @@ func TestBlockCacheLRUEviction(t *testing.T) {
 func TestMetaCacheTTL(t *testing.T) {
 	m := NewMetaCache(40*time.Millisecond, 40*time.Millisecond)
 
-	m.PutHead("b", "k", 1234)
-	if size, ok := m.GetHead("b", "k"); !ok || size != 1234 {
+	m.PutHead("b", "k", 1234, "")
+	if size, _, ok := m.GetHead("b", "k"); !ok || size != 1234 {
 		t.Fatalf("GetHead = (%d,%v), want (1234,true)", size, ok)
 	}
 
 	time.Sleep(60 * time.Millisecond)
-	if _, ok := m.GetHead("b", "k"); ok {
+	if _, _, ok := m.GetHead("b", "k"); ok {
 		t.Fatal("HEAD entry should have expired")
 	}
 
 	// InvalidateObject clears HEAD immediately.
-	m.PutHead("b", "k2", 9)
+	m.PutHead("b", "k2", 9, "")
 	m.InvalidateObject("b", "k2")
-	if _, ok := m.GetHead("b", "k2"); ok {
+	if _, _, ok := m.GetHead("b", "k2"); ok {
 		t.Fatal("InvalidateObject should drop the HEAD entry")
 	}
 }

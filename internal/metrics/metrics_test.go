@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,11 @@ import (
 )
 
 func newCollector(t *testing.T) *Collector {
+	c, _ := newCollectorStore(t)
+	return c
+}
+
+func newCollectorStore(t *testing.T) (*Collector, *metadata.Store) {
 	t.Helper()
 	base := t.TempDir()
 	eng, err := storage.NewFileSystem(filepath.Join(base, "data"))
@@ -23,7 +29,7 @@ func newCollector(t *testing.T) *Collector {
 		t.Fatalf("store: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
-	return NewCollector(store, eng)
+	return NewCollector(store, eng), store
 }
 
 func TestCollectorCounters(t *testing.T) {
@@ -63,7 +69,10 @@ func TestCollectorUnknownMethodBucketsToOther(t *testing.T) {
 }
 
 func TestCollectorServeHTTP(t *testing.T) {
-	c := newCollector(t)
+	c, store := newCollectorStore(t)
+	if err := store.CreateBucket("b1"); err != nil {
+		t.Fatal(err)
+	}
 	c.RecordRequest("GET")
 	c.RecordError()
 	c.RecordLatency(50 * time.Millisecond)
@@ -87,5 +96,51 @@ func TestCollectorServeHTTP(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/metrics output missing %q\n---\n%s", want, body)
 		}
+	}
+}
+
+// Per-bucket counters were kept for any name a request carried, before it was
+// authenticated or the bucket was looked up. A hundred anonymous requests to
+// made-up names filled the table for good, and no real bucket got counters
+// again until a restart. Only buckets that exist are counted, and the slot of a
+// deleted bucket is given to a new one.
+func TestMadeUpBucketNamesDoNotTakeTheBucketMetricsTable(t *testing.T) {
+	c, store := newCollectorStore(t)
+	for i := 0; i < 2*maxBucketMetrics; i++ {
+		c.RecordBucketRequest(fmt.Sprintf("made-up-%d", i), "GET")
+	}
+	if err := store.CreateBucket("real"); err != nil {
+		t.Fatal(err)
+	}
+	c.RecordBucketRequest("real", "GET")
+
+	rec := httptest.NewRecorder()
+	c.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `vaults3_bucket_requests_total{bucket="real",method="GET"} 1`) {
+		t.Fatalf("a real bucket got no counters after requests to made-up names")
+	}
+	if strings.Contains(body, "made-up-") {
+		t.Fatalf("/metrics lists bucket names that do not exist")
+	}
+
+	// A full table of real buckets, one of them deleted since: its slot goes to
+	// the next new bucket.
+	for i := 0; len(c.bucketMetrics) < maxBucketMetrics; i++ {
+		name := fmt.Sprintf("b-%d", i)
+		if err := store.CreateBucket(name); err != nil {
+			t.Fatal(err)
+		}
+		c.RecordBucketRequest(name, "GET")
+	}
+	if err := store.DeleteBucket("b-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateBucket("newer"); err != nil {
+		t.Fatal(err)
+	}
+	c.RecordBucketRequest("newer", "GET")
+	if c.getBucketMetrics("newer") == nil {
+		t.Fatal("a new bucket got no counters although a deleted one held a slot")
 	}
 }

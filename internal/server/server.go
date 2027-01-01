@@ -170,7 +170,9 @@ type Server struct {
 	replWorker           *replication.Worker
 	biDirWorker          *replication.BiDirectionalWorker
 	replicationFunc      func(eventType, bucket, key string, size int64, etag, versionID string)
-	deleteClocks         *replication.DeleteClocks // active-active only
+	notifyFunc           func(eventType, bucket, key string, size int64, etag, versionID string) // S3 and dashboard writes
+	lambdaFunc           func(eventType, bucket, key string, size int64, etag, versionID string) // nil without lambda
+	deleteClocks         *replication.DeleteClocks                                               // active-active only
 	searchIndex          *search.Index
 	eventBus             *api.EventBus
 	traceBus             *api.TraceBroadcaster
@@ -211,6 +213,10 @@ func New(cfg *config.Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init storage: %w", err)
 	}
+	// Keys are file names, so a volume that ignores case or Unicode
+	// normalization gives two keys one file. Said once at startup; running on
+	// such a volume stays allowed, as it was.
+	storage.WarnIfKeysFold("data_dir", cfg.Storage.DataDir)
 	setIdleTimeout(cfg.Server)
 	setSendTimeout(cfg.Server)
 	// Archives staged by a run that was stopped mid-upload are never used.
@@ -234,6 +240,7 @@ func New(cfg *config.Config) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("init cold storage: %w", err)
 		}
+		storage.WarnIfKeysFold("tiering.cold_data_dir", cfg.Tiering.ColdDataDir)
 		engine = storage.NewColdTier(fs, coldFS)
 	}
 
@@ -303,8 +310,10 @@ func New(cfg *config.Config) (*Server, error) {
 	// still read: openSealed in the storage package unwraps an outer compression
 	// before the blob reaches the decryptor. Nothing has to be rewritten, and both
 	// layouts can coexist in one bucket forever.
+	var compressor *storage.CompressedEngine
 	if cfg.Compression.Enabled {
-		engine = storage.NewCompressedEngine(engine)
+		compressor = storage.NewCompressedEngine(engine)
+		engine = compressor
 		// Writes are zstd; gzip is still decoded on read for objects written by
 		// older versions. The log said "gzip" long after that stopped being true.
 		slog.Info("compression enabled", "algorithm", "zstd", "reads", "zstd+gzip",
@@ -321,6 +330,9 @@ func New(cfg *config.Config) (*Server, error) {
 		}
 		ecEngine = ec
 		engine = ec
+		for _, dir := range cfg.Erasure.DataDirs {
+			storage.WarnIfKeysFold("erasure.data_dirs", dir)
+		}
 		slog.Info("erasure coding enabled",
 			"data_shards", cfg.Erasure.DataShards,
 			"parity_shards", cfg.Erasure.ParityShards,
@@ -558,6 +570,24 @@ func New(cfg *config.Config) (*Server, error) {
 		}
 	}
 
+	// The compressor asks an object's record only for a blob in one of the two
+	// layouts it no longer writes, to tell its own old output from a user's
+	// gzip or zstd file stored as it came while compression was off.
+	if compressor != nil {
+		compressor.RecordSize = func(bucket, key, versionID string) (int64, bool) {
+			var m *metadata.ObjectMeta
+			if versionID == "" {
+				m, _ = metaStore.GetObjectMeta(bucket, key)
+			} else {
+				m, _ = metaStore.GetObjectVersion(bucket, key, versionID)
+			}
+			if m == nil || m.DeleteMarker {
+				return 0, false
+			}
+			return m.Size, true
+		}
+	}
+
 	// Initialize erasure healer if EC is enabled
 	if ecEngine != nil {
 		healInterval := cfg.Erasure.HealInterval
@@ -706,6 +736,9 @@ func New(cfg *config.Config) (*Server, error) {
 	s3h.SetSpaceGuard(space)
 	s3h.SetPrivateEndpoints(cfg.Notifications.AllowPrivateWebhooks, cfg.Lambda.AllowPrivateEndpoints)
 	s3h.SetPerBucketMode(cfg.Encryption.PerBucket)
+	if perBucketEngine != nil {
+		s3h.SetSealProbe(perBucketEngine.ObjectSealed)
+	}
 
 	// Node write gate (drain): shared by the S3 handler (rejects object writes when
 	// draining) and the admin API (toggles it). Starts writable.
@@ -1075,10 +1108,12 @@ func New(cfg *config.Config) (*Server, error) {
 	// The dashboard's live event stream (/api/v1/events) reads from this bus.
 	// Nothing published to it, so the stream answered 503 forever.
 	eventBus := api.NewEventBus()
-	s3h.SetNotificationFunc(func(eventType, bucket, key string, size int64, etag, versionID string) {
+	// Kept on the server so dashboard writes use the same function.
+	notifyFunc := func(eventType, bucket, key string, size int64, etag, versionID string) {
 		notifyDispatcher.Dispatch(bucket, key, eventType, size, etag, versionID)
 		eventBus.Publish(eventType, bucket, key, size, etag)
-	})
+	}
+	s3h.SetNotificationFunc(notifyFunc)
 
 	// Initialize replication worker if enabled
 	var replWorker *replication.Worker
@@ -1160,6 +1195,7 @@ func New(cfg *config.Config) (*Server, error) {
 			// (see raftscope.go). Acknowledging through Raft deleted events with
 			// the same local ID on every other node.
 			replWorker = replication.NewWorker(store, engine, cfg.Replication)
+			replWorker.SetObjectStore(metaStore)
 			replicationFunc = func(eventType, bucket, key string, size int64, etag, versionID string) {
 				evtType := "put"
 				if eventType == "s3:ObjectRemoved:Delete" {
@@ -1167,12 +1203,13 @@ func New(cfg *config.Config) (*Server, error) {
 				}
 				for _, peer := range cfg.Replication.Peers {
 					store.EnqueueReplication(metadata.ReplicationEvent{
-						Type:   evtType,
-						Bucket: bucket,
-						Key:    key,
-						ETag:   etag,
-						Peer:   peer.Name,
-						Size:   size,
+						Type:      evtType,
+						Bucket:    bucket,
+						Key:       key,
+						VersionID: versionID,
+						ETag:      etag,
+						Peer:      peer.Name,
+						Size:      size,
 					})
 				}
 			}
@@ -1288,15 +1325,17 @@ func New(cfg *config.Config) (*Server, error) {
 
 	// Initialize lambda trigger manager if enabled
 	var lambdaMgr *lambda.TriggerManager
+	var lambdaFunc func(eventType, bucket, key string, size int64, etag, versionID string)
 	if cfg.Lambda.Enabled {
 		lambdaMgr = lambda.NewTriggerManager(metaStore, engine, cfg.Lambda)
 		lambdaMgr.SetPlacement(placement)
 		if cfg.Lambda.AllowPrivateEndpoints {
 			lambdaMgr.AllowPrivateEndpoints(true)
 		}
-		s3h.SetLambdaFunc(func(eventType, bucket, key string, size int64, etag, versionID string) {
+		lambdaFunc = func(eventType, bucket, key string, size int64, etag, versionID string) {
 			lambdaMgr.Dispatch(bucket, key, eventType, size, etag, versionID)
-		})
+		}
+		s3h.SetLambdaFunc(lambdaFunc)
 		slog.Info("lambda triggers enabled", "workers", cfg.Lambda.MaxWorkers, "queue_size", cfg.Lambda.QueueSize)
 	}
 
@@ -1325,6 +1364,8 @@ func New(cfg *config.Config) (*Server, error) {
 		replWorker:           replWorker,
 		biDirWorker:          biDirWorker,
 		replicationFunc:      replicationFunc,
+		notifyFunc:           notifyFunc,
+		lambdaFunc:           lambdaFunc,
 		deleteClocks:         deleteClocks,
 		searchIndex:          searchIdx,
 		eventBus:             eventBus,
@@ -1350,6 +1391,24 @@ func New(cfg *config.Config) (*Server, error) {
 		ecHealer:             ecHealer,
 		s3Auth:               auth,
 	}, nil
+}
+
+// dashboardEventHooks is the part of the API handler wireDashboardEvents sets.
+type dashboardEventHooks interface {
+	SetNotificationFunc(api.ReplicationFunc)
+	SetLambdaFunc(api.ReplicationFunc)
+}
+
+// wireDashboardEvents gives dashboard uploads and rollbacks the event
+// notifications and lambda triggers an S3 PUT has. They sent and ran none
+// before, so a webhook or function meant for every new file missed those.
+func (s *Server) wireDashboardEvents(h dashboardEventHooks) {
+	if s.notifyFunc != nil {
+		h.SetNotificationFunc(s.notifyFunc)
+	}
+	if s.lambdaFunc != nil {
+		h.SetLambdaFunc(s.lambdaFunc)
+	}
 }
 
 // Run starts the server and blocks until shutdown signal is received.
@@ -1380,12 +1439,19 @@ func (s *Server) Run() error {
 	migrator := newMigrator(s.cfg, s.metaStore, s.engine)
 	migrator.SetPlacement(s.migrationPlacement)
 	apiHandler.SetMigrator(migrator)
-	apiHandler.SetSnapshotManager(snapshot.NewManager(s.metaStore))
+	snapshots := snapshot.NewManager(s.metaStore)
+	if s.replicationFunc != nil {
+		// A restore re-points keys and writes delete markers in metadata only:
+		// the other sites hear of it like any other write.
+		snapshots.SetChangeFunc(s.replicationFunc)
+	}
+	apiHandler.SetSnapshotManager(snapshots)
 	// Per-bucket encryption controls (enable/rotate/shred) for the dashboard share
 	// the SAME manager as the engine, so a shred evicts the live key cache too.
 	if s.keyMgr != nil {
 		apiHandler.SetKeyManager(s.keyMgr)
 	}
+	s.wireDashboardEvents(apiHandler)
 	if s.replicationFunc != nil {
 		apiHandler.SetReplicationFunc(s.replicationFunc)
 		if s.deleteClocks != nil {

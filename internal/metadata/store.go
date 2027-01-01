@@ -308,6 +308,11 @@ type MultipartUpload struct {
 	LockMode        string `json:"lock_mode,omitempty"`
 	LockRetainUntil string `json:"lock_retain_until,omitempty"`
 	LockLegalHold   string `json:"lock_legal_hold,omitempty"`
+
+	// SSECustomerKeyMD5 is set when the upload was started with a customer key
+	// (SSE-C). Every part and the completion must then carry the same key, and
+	// the completed object is sealed with it. Only the key's MD5 is kept.
+	SSECustomerKeyMD5 string `json:"ssec_key_md5,omitempty"`
 }
 
 type PartInfo struct {
@@ -546,6 +551,12 @@ func (s *Store) CreateBucket(name string) error {
 		if b.Get([]byte(name)) != nil {
 			return fmt.Errorf("bucket already exists: %s", name)
 		}
+		// A new bucket starts empty. A write that committed after an earlier
+		// bucket of this name was deleted left its record behind, and the new
+		// bucket, perhaps another tenant's, served that object as its own.
+		if err := dropBucketRecordsTx(tx, name); err != nil {
+			return err
+		}
 		info := BucketInfo{Name: name, CreatedAt: time.Now().UTC()}
 		data, err := json.Marshal(info)
 		if err != nil {
@@ -555,11 +566,81 @@ func (s *Store) CreateBucket(name string) error {
 	})
 }
 
+// ErrBucketNotEmpty refuses to delete a bucket that holds an object or a
+// version.
+var ErrBucketNotEmpty = errors.New("bucket not empty")
+
+// IsBucketNotEmpty reports ErrBucketNotEmpty, also when it comes back as text
+// from the cluster leader a write was forwarded to.
+func IsBucketNotEmpty(err error) bool {
+	return err != nil && (errors.Is(err, ErrBucketNotEmpty) || strings.Contains(err.Error(), ErrBucketNotEmpty.Error()))
+}
+
+// bucketHoldsDataTx reports whether the bucket has a current object that is not
+// a delete marker, or any version: what BucketHasData looks for, read in the
+// transaction that is about to remove the bucket's records.
+//
+// The emptiness check before a bucket delete runs at the node handling the
+// request, apart from the delete's own commands. On a cluster a PUT through
+// another node can commit in between, and the delete then wiped the record of
+// an object its client was told was stored, or left it under a bucket that no
+// longer existed. Checked here, in the state machine, every node refuses the
+// same delete.
+func bucketHoldsDataTx(tx *bolt.Tx, bucket string) bool {
+	if ob := tx.Bucket(objectsBucket); ob != nil {
+		prefix := []byte(bucket + "/")
+		c := ob.Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			var meta ObjectMeta
+			if json.Unmarshal(v, &meta) == nil && meta.Bucket == bucket && !meta.DeleteMarker {
+				return true
+			}
+		}
+	}
+	if vb := tx.Bucket(objectVersionsBucket); vb != nil {
+		prefix := []byte(bucket + "\x00")
+		c := vb.Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			var meta ObjectMeta
+			if json.Unmarshal(v, &meta) == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dropBucketRecordsTx removes every object and version record of a bucket that
+// does not exist, with its cached counters.
+func dropBucketRecordsTx(tx *bolt.Tx, bucket string) error {
+	if ob := tx.Bucket(objectsBucket); ob != nil {
+		if err := deletePrefix(ob, []byte(bucket+"/")); err != nil {
+			return err
+		}
+	}
+	if vb := tx.Bucket(objectVersionsBucket); vb != nil {
+		if err := deletePrefix(vb, []byte(bucket+"\x00")); err != nil {
+			return err
+		}
+	}
+	for _, name := range [][]byte{bucketStatsBucket, bucketStoredBucket} {
+		if sb := tx.Bucket(name); sb != nil {
+			if err := sb.Delete([]byte(bucket)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Store) DeleteBucket(name string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketsBucket)
 		if b.Get([]byte(name)) == nil {
 			return fmt.Errorf("bucket not found: %s", name)
+		}
+		if bucketHoldsDataTx(tx, name) {
+			return fmt.Errorf("%w: %s", ErrBucketNotEmpty, name)
 		}
 		if sb := tx.Bucket(bucketStatsBucket); sb != nil {
 			sb.Delete([]byte(name))
@@ -728,14 +809,30 @@ func (s *Store) policyAllowsAnonymous(target policyTarget, action string, ctx ma
 
 	allowed := false
 	for _, stmt := range policy.Statement {
-		if !isAnonymousPrincipal(stmt.Principal) {
-			continue
-		}
-		if !matchesPolicyAction(stmt.Action, action) {
-			continue
-		}
-		if !policyResourceCovers(stmt.Resource, target) {
-			continue
+		deny := strings.EqualFold(stmt.Effect, "Deny")
+		if deny {
+			// A Deny is matched the way BucketPolicyDenies matches it, with
+			// NotPrincipal, NotAction and NotResource. Matching Principal,
+			// Action and Resource only skipped every Deny written with a Not
+			// form, so "Deny s3:GetObject NotResource b/public/*" stopped
+			// signed callers and let anonymous ones read b/secret.txt.
+			if !denyStatementCovers(stmt, target, action, "") {
+				continue
+			}
+		} else {
+			// An Allow written with NotResource, NotAction or NotPrincipal
+			// grants nothing here, where AWS would grant. That is kept on
+			// purpose: reading those forms now would make buckets public after
+			// an upgrade without anyone changing their policy.
+			if !isAnonymousPrincipal(stmt.Principal) {
+				continue
+			}
+			if !matchesPolicyAction(stmt.Action, action) {
+				continue
+			}
+			if !policyResourceCovers(stmt.Resource, target) {
+				continue
+			}
 		}
 		if len(stmt.Condition) > 0 {
 			conds := make(map[string]map[string][]string, len(stmt.Condition))
@@ -792,30 +889,7 @@ func (s *Store) BucketPolicyDenies(bucket, key, action, user string, ctx map[str
 		if !strings.EqualFold(stmt.Effect, "Deny") {
 			continue
 		}
-		// Who: Principal names everyone or this user, or NotPrincipal names
-		// everyone except this user.
-		switch {
-		case stmt.NotPrincipal != nil:
-			if isAnonymousPrincipal(stmt.NotPrincipal) || principalNamesUser(stmt.NotPrincipal, user) {
-				continue
-			}
-		case !isAnonymousPrincipal(stmt.Principal) && !principalNamesUser(stmt.Principal, user):
-			continue
-		}
-		switch {
-		case stmt.NotAction != nil:
-			if matchesPolicyAction(stmt.NotAction, action) {
-				continue
-			}
-		case !matchesPolicyAction(stmt.Action, action):
-			continue
-		}
-		switch {
-		case stmt.NotResource != nil:
-			if policyResourceCovers(stmt.NotResource, target) {
-				continue
-			}
-		case !policyResourceCovers(stmt.Resource, target):
+		if !denyStatementCovers(stmt, target, action, user) {
 			continue
 		}
 		if len(stmt.Condition) > 0 {
@@ -838,6 +912,41 @@ func (s *Store) BucketPolicyDenies(bucket, key, action, user string, ctx map[str
 		return true
 	}
 	return false
+}
+
+// denyStatementCovers reports whether a Deny statement names the caller, the
+// action and the target, ignoring its Condition. user is the IAM user name,
+// "" for an anonymous request. It is shared by the signed and the anonymous
+// evaluation so that both read NotPrincipal, NotAction and NotResource alike.
+func denyStatementCovers(stmt policyStatement, target policyTarget, action, user string) bool {
+	// Who: Principal names everyone or this user, or NotPrincipal names
+	// everyone except this user. An anonymous caller is never named by a
+	// NotPrincipal other than "*".
+	switch {
+	case stmt.NotPrincipal != nil:
+		if isAnonymousPrincipal(stmt.NotPrincipal) || principalNamesUser(stmt.NotPrincipal, user) {
+			return false
+		}
+	case !isAnonymousPrincipal(stmt.Principal) && !principalNamesUser(stmt.Principal, user):
+		return false
+	}
+	switch {
+	case stmt.NotAction != nil:
+		if matchesPolicyAction(stmt.NotAction, action) {
+			return false
+		}
+	case !matchesPolicyAction(stmt.Action, action):
+		return false
+	}
+	switch {
+	case stmt.NotResource != nil:
+		if policyResourceCovers(stmt.NotResource, target) {
+			return false
+		}
+	case !policyResourceCovers(stmt.Resource, target):
+		return false
+	}
+	return true
 }
 
 var unsupportedConditionWarned sync.Map
@@ -915,10 +1024,11 @@ func isAnonymousPrincipal(principal interface{}) bool {
 }
 
 // matchesPolicyAction reports whether the statement's Action covers the wanted
-// action, honouring wildcards such as "s3:*" and "s3:Get*".
+// action, honouring wildcards such as "s3:*" and "s3:Get*". Case is ignored,
+// as in identity policies and on AWS.
 func matchesPolicyAction(actions interface{}, want string) bool {
 	for _, pattern := range policyStringList(actions) {
-		if iam.MatchWildcard(pattern, want) {
+		if iam.MatchAction(pattern, want) {
 			return true
 		}
 	}
@@ -1769,8 +1879,31 @@ func deletePrefix(b *bolt.Bucket, prefix []byte) error {
 }
 
 func (s *Store) DeleteBucketObjectMeta(bucket string) error {
+	return s.deleteBucketObjectMeta(bucket, false, 0, 0)
+}
+
+// DeleteEmptyBucketObjectMeta is DeleteBucketObjectMeta as the cluster's state
+// machine applies it for a bucket delete: it refuses a bucket that still holds
+// an object or a version (see bucketHoldsDataTx). The emptiness check before it
+// ran on the node handling the request, and a PUT committed through another
+// node since had its record wiped although its client was told it was stored.
+// On a single node the bucket delete keeps writes out itself
+// (storage.LockBucketDelete).
+func (s *Store) DeleteEmptyBucketObjectMeta(bucket string) error {
+	return s.deleteBucketObjectMeta(bucket, true, 0, 0)
+}
+
+func (s *Store) deleteBucketObjectMeta(bucket string, onlyEmpty bool, markAt, created int64) error {
 	prefix := []byte(bucket + "/")
 	return s.db.Update(func(tx *bolt.Tx) error {
+		if onlyEmpty && bucketHoldsDataTx(tx, bucket) {
+			return fmt.Errorf("%w: %s", ErrBucketNotEmpty, bucket)
+		}
+		if markAt != 0 {
+			if err := markBucketDeleteCheckedTx(tx, bucket, markAt, created); err != nil {
+				return err
+			}
+		}
 		if err := deletePrefix(tx.Bucket(objectsBucket), prefix); err != nil {
 			return err
 		}
@@ -2095,6 +2228,10 @@ func (s *Store) DeleteObjectVersion(bucket, key, versionID string) error {
 	})
 }
 
+// versionListDecodeHook, when set by a test, is called for every version
+// record ListObjectVersions decodes, so a test can count how many it read.
+var versionListDecodeHook func()
+
 // ListObjectVersions returns all versions for a bucket, optionally filtered by prefix.
 func (s *Store) ListObjectVersions(bucket, prefix, keyMarker, versionMarker string, maxKeys int) ([]ObjectMeta, bool, error) {
 	var versions []ObjectMeta
@@ -2120,11 +2257,27 @@ func (s *Store) ListObjectVersions(bucket, prefix, keyMarker, versionMarker stri
 				startKey = append(versionPrefix(bucket, keyMarker), 0xff)
 			}
 		}
+		// Index keys are bucket\x00key\x00version, so every version of every
+		// key under the prefix sits in one contiguous range that starts at
+		// bucket\x00prefix. Seeking there and stopping at the end of the range
+		// reads only the matching records. Starting at the bucket and skipping
+		// non-matching keys decoded the bucket's whole version index on every
+		// request, which cost seconds on large buckets.
+		rangePrefix := bucketPrefix
+		if prefix != "" {
+			rangePrefix = []byte(bucket + "\x00" + prefix)
+			if bytes.Compare(startKey, rangePrefix) < 0 {
+				startKey = rangePrefix
+			}
+		}
 
 		for k, v := c.Seek(startKey); k != nil; k, v = c.Next() {
-			// Stop if we've left this bucket's entries
-			if len(k) < len(bucketPrefix) || string(k[:len(bucketPrefix)]) != string(bucketPrefix) {
+			// Stop once we have left this bucket's entries, or the prefix range.
+			if !bytes.HasPrefix(k, rangePrefix) {
 				break
+			}
+			if versionListDecodeHook != nil {
+				versionListDecodeHook()
 			}
 
 			var meta ObjectMeta
@@ -2296,6 +2449,26 @@ func (s *Store) ListLatestObjectsDelimited(bucket, prefix, delimiter, startAfter
 			rel := key[len(prefix):]
 			if idx := strings.Index(rel, delimiter); idx >= 0 {
 				cp := prefix + rel[:idx+len(delimiter)] // e.g. "photos/2026/"
+				// A start-after that is this common prefix, or a key inside it,
+				// means the prefix was already listed: V1 sends the last common
+				// prefix of a page back as its marker, and S3 skips the whole
+				// rolled-up prefix for it. Listing it again returned the same
+				// prefix for every such marker, so a V1 client paging past a
+				// folder never got further.
+				if startAfter != "" && strings.HasPrefix(startAfter, cp) {
+					k, v = c.Seek(append([]byte(bucketPrefix+cp), 0xff))
+					continue
+				}
+				// A key whose latest version is a delete marker does not make
+				// its folder exist: S3 lists a common prefix only when a live
+				// object sits under it. Step to the next key, still inside the
+				// folder; the first live one rolls the folder up and seeks past
+				// the rest. Checking this before max-keys also keeps a trailing
+				// folder of markers from marking a full page truncated.
+				if meta.DeleteMarker {
+					k, v = c.Next()
+					continue
+				}
 				if maxKeys > 0 && len(objects)+len(prefixes) >= maxKeys {
 					truncated = true
 					break
@@ -3615,6 +3788,95 @@ func (s *policyStatements) UnmarshalJSON(b []byte) error {
 func ValidateBucketPolicy(policyJSON []byte) error {
 	var policy bucketPolicyDoc
 	return json.Unmarshal(policyJSON, &policy)
+}
+
+// BucketPolicyIsPublic reports whether a policy would grant something to
+// everyone, which BlockPublicPolicy refuses to store (AWS answers 403).
+//
+// "Everyone" is what the anonymous read path grants to: an Allow whose
+// Principal is the wildcard, or whose NotPrincipal does not name it
+// (allowStatementCoversAnonymous). As on AWS, a statement held to fixed
+// callers by a condition is not public: a condition on the source address,
+// network, account, organization or principal, with values that are not
+// wildcards, and an operator that is neither IfExists (which lets a request
+// without the key through) nor a negation. Any other condition,
+// aws:SecureTransport for one, still leaves the statement open to the
+// internet. An unreadable policy is reported as not public;
+// ValidateBucketPolicy refuses it first.
+func BucketPolicyIsPublic(policyJSON []byte) bool {
+	var policy bucketPolicyDoc
+	if err := json.Unmarshal(policyJSON, &policy); err != nil {
+		return false
+	}
+	for _, stmt := range policy.Statement {
+		if !strings.EqualFold(stmt.Effect, "Allow") {
+			continue
+		}
+		if stmt.Principal == nil && stmt.NotPrincipal == nil {
+			continue
+		}
+		if stmt.Principal != nil && !isAnonymousPrincipal(stmt.Principal) {
+			continue
+		}
+		if stmt.NotPrincipal != nil && isAnonymousPrincipal(stmt.NotPrincipal) {
+			continue
+		}
+		if conditionRestrictsCallers(stmt.Condition) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// restrictingConditionKeys are the condition keys that hold a statement to
+// known callers, the ones AWS reads when it decides that a policy is not
+// public.
+var restrictingConditionKeys = map[string]bool{
+	"aws:sourceip":              true,
+	"aws:sourcevpc":             true,
+	"aws:sourcevpce":            true,
+	"aws:sourcearn":             true,
+	"aws:sourceaccount":         true,
+	"aws:sourceowner":           true,
+	"aws:principalorgid":        true,
+	"aws:principalaccount":      true,
+	"aws:principalarn":          true,
+	"aws:userid":                true,
+	"aws:username":              true,
+	"s3:dataaccesspointarn":     true,
+	"s3:dataaccesspointaccount": true,
+}
+
+// conditionRestrictsCallers reports whether a statement's Condition holds it
+// to fixed callers (see BucketPolicyIsPublic).
+func conditionRestrictsCallers(cond map[string]map[string]conditionValues) bool {
+	for op, kvs := range cond {
+		// IfExists lets a request without the key through, a negated
+		// operator (NotIpAddress, StringNotEquals) lets everyone else
+		// through, and Null only asks whether the key is present: none of
+		// them holds the statement to known callers.
+		lop := strings.ToLower(op)
+		if strings.HasSuffix(lop, "ifexists") || strings.Contains(lop, "not") || lop == "null" {
+			continue
+		}
+		for k, vals := range kvs {
+			if !restrictingConditionKeys[strings.ToLower(k)] || len(vals) == 0 {
+				continue
+			}
+			open := false
+			for _, v := range vals {
+				if strings.Contains(v, "*") || v == "0.0.0.0/0" || v == "::/0" {
+					open = true
+					break
+				}
+			}
+			if !open {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var unreadablePolicyWarned sync.Map

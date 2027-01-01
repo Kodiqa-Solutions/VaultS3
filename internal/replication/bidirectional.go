@@ -259,6 +259,13 @@ func (w *BiDirectionalWorker) applyRemoteChange(ctx context.Context, peer config
 		slog.Warn("bidirectional: skipping a change to a key this server cannot store", "bucket", change.Bucket, "key", change.Key, "reason", msg)
 		return nil
 	}
+	// So is a bucket named like the engine's own folders, or one that is no
+	// single path segment: a change creates the bucket here if it is missing,
+	// and its objects would replace those folders (storage.IsReservedBucketName).
+	if storage.IsReservedBucketName(change.Bucket) || !storage.IsSafeBucketName(change.Bucket) {
+		slog.Warn("bidirectional: skipping a change to a bucket name this server cannot use", "bucket", change.Bucket, "key", change.Key)
+		return nil
+	}
 	v, _ := w.store.GetBucketVersioning(change.Bucket)
 	if change.VersionID != "" {
 		return w.applyRemoteVersion(ctx, peer, change, v)

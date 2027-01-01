@@ -28,6 +28,10 @@ func LockCommitRead(bucket, key string) (unlock func()) {
 }
 
 func lockCommit(bucket, key string, read bool) (unlock func()) {
+	leave := func() {}
+	if !read {
+		leave = enterBucket(bucket)
+	}
 	id := bucket + "\x00" + key
 	commitLocks.mu.Lock()
 	if commitLocks.m == nil {
@@ -58,6 +62,7 @@ func lockCommit(bucket, key string, read bool) (unlock func()) {
 				delete(commitLocks.m, id)
 			}
 			commitLocks.mu.Unlock()
+			leave()
 		})
 	}
 }

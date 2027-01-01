@@ -136,8 +136,7 @@ func TestScanSkipsObjectOverwrittenSinceSnapshot(t *testing.T) {
 // destroyed.
 func TestExpiryInEnabledBucketWritesDeleteMarker(t *testing.T) {
 	w, g, eng := newGuardedWorker(t, "Enabled")
-	// Expiry only: a noncurrent rule in the same pass would then (correctly)
-	// remove the null version this test is looking for.
+	// Expiry only, so the test looks at the expiry step alone.
 	g.Store.PutLifecycleRule("b", metadata.LifecycleRule{Status: "Enabled", ExpirationDays: 1})
 	g.Store.PutObjectMeta(metadata.ObjectMeta{Bucket: "b", Key: "k", ETag: "e", LastModified: old})
 	w.scan()
@@ -170,11 +169,14 @@ func TestExpiryInSuspendedBucketWritesNullMarker(t *testing.T) {
 // retention must stop lifecycle from destroying them.
 func TestNoncurrentExpiryRespectsObjectLock(t *testing.T) {
 	w, g, _ := newGuardedWorker(t, "Enabled")
+	// Noncurrent expiry only: the versions became noncurrent long ago, when
+	// the next one was written, so each of them is past the rule's age.
+	g.Store.PutLifecycleRule("b", metadata.LifecycleRule{Status: "Enabled", NoncurrentVersionExpirationDays: 1})
 	now := time.Now().UTC().Unix()
 	g.Store.PutObjectVersion(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v1", ETag: "1", LastModified: old, LegalHold: true})
 	g.Store.PutObjectVersion(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v2", ETag: "2", LastModified: old + 1, RetentionMode: "GOVERNANCE", RetentionUntil: now + 86400})
 	g.Store.PutObjectVersion(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v3", ETag: "3", LastModified: old + 2})
-	latest := metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v4", ETag: "4", LastModified: now, IsLatest: true}
+	latest := metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v4", ETag: "4", LastModified: old + 3, IsLatest: true}
 	g.Store.PutObjectVersion(latest)
 	g.Store.PutObjectMeta(latest)
 	w.scan()
@@ -195,22 +197,29 @@ func (f *failingVersionEngine) DeleteObjectVersion(string, string, string) error
 	return errors.New("disk refused")
 }
 
-// When the data cannot be deleted the version record must stay, or the bytes
-// are orphaned with nothing pointing at them, and it must not count as done.
-func TestNoncurrentExpiryKeepsRecordWhenDataDeleteFails(t *testing.T) {
+// The record goes before the data, so a data delete that fails after it only
+// leaves an orphan for the reclaim scan: the version is expired all the same,
+// and the copies on other nodes are still reaped. The other order left, when
+// the metadata delete failed, a listed version whose data was gone for good.
+func TestNoncurrentExpiryDoneWhenOnlyDataDeleteFails(t *testing.T) {
 	g := &walkGuardStore{Store: newTestStore(t), t: t}
 	g.Store.CreateBucket("b")
 	g.Store.SetBucketVersioning("b", "Enabled")
 	g.Store.PutLifecycleRule("b", metadata.LifecycleRule{Status: "Enabled", NoncurrentVersionExpirationDays: 1})
 	g.Store.PutObjectVersion(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v1", ETag: "1", LastModified: old})
-	latest := metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v2", ETag: "2", LastModified: time.Now().Unix(), IsLatest: true}
+	latest := metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: "v2", ETag: "2", LastModified: old + 1, IsLatest: true}
 	g.Store.PutObjectVersion(latest)
 	g.Store.PutObjectMeta(latest)
 
 	w := NewWorker(g, &failingVersionEngine{}, 3600, 0)
+	var reaped []string
+	w.SetReaper(func(bucket, key, versionID string) { reaped = append(reaped, versionID) })
 	w.scan()
-	if _, err := g.Store.GetObjectVersion("b", "k", "v1"); err != nil {
-		t.Fatal("version record deleted although its data could not be")
+	if _, err := g.Store.GetObjectVersion("b", "k", "v1"); err == nil {
+		t.Fatal("the expired version still lists")
+	}
+	if len(reaped) != 1 || reaped[0] != "v1" {
+		t.Fatalf("copies elsewhere reaped for %v, want [v1]", reaped)
 	}
 }
 
@@ -219,6 +228,9 @@ func TestNoncurrentExpiryKeepsRecordWhenDataDeleteFails(t *testing.T) {
 // in the same second the current version could be expired as noncurrent.
 func TestNoncurrentExpiryKeepsTheCurrentVersionWrittenInTheSameSecond(t *testing.T) {
 	w, g, _ := newGuardedWorker(t, "Enabled")
+	// Noncurrent expiry only: Expiration would rightly hide the old current
+	// version behind a delete marker, which is not what this test is about.
+	g.Store.PutLifecycleRule("b", metadata.LifecycleRule{Status: "Enabled", NoncurrentVersionExpirationDays: 1})
 	for _, v := range []string{"a1", "a2", "a3"} {
 		g.Store.PutObjectVersion(metadata.ObjectMeta{Bucket: "b", Key: "k", VersionID: v, ETag: v, LastModified: old})
 	}

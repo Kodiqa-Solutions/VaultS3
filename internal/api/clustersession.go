@@ -73,14 +73,25 @@ func (p *peerSessions) get(id [sha256.Size]byte) peerSession {
 func (p *peerSessions) put(id [sha256.Size]byte, s peerSession) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[[sha256.Size]byte]peerSession{}
+	}
+	// A node cannot check the signature of another node's session, so anyone can
+	// send made-up ones and each is refused once. When the cache is full,
+	// refusals and sessions past their grace go first. A refusal never pushes out
+	// a session a node accepted: emptying the cache for one used to sign every
+	// real user out while their node was restarting.
 	if len(p.m) >= maxPeerSessions {
 		for k, old := range p.m {
-			if time.Since(old.asked) > sessionFresh {
+			if old.user == "" || time.Since(old.accepted) > sessionGrace {
 				delete(p.m, k)
 			}
 		}
 	}
-	if p.m == nil || len(p.m) >= maxPeerSessions {
+	if len(p.m) >= maxPeerSessions {
+		if s.user == "" {
+			return
+		}
 		p.m = map[[sha256.Size]byte]peerSession{}
 	}
 	p.m[id] = s

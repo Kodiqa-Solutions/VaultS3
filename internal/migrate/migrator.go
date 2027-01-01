@@ -184,6 +184,18 @@ func (m *Manager) Start(cfg StartConfig) (string, error) {
 	if len(buckets) == 0 {
 		return "", &RequestError{Msg: "no buckets to migrate"}
 	}
+	// Checked here, before the job exists, and not only when the job reaches
+	// the bucket. The job used to answer 202, then stop with an error at the
+	// first unusable name, and never copy the valid buckets listed after it.
+	for _, bucket := range buckets {
+		if problem := unusableBucketName(bucket); problem != "" {
+			msg := problem
+			if len(cfg.Buckets) == 0 {
+				msg += "; choose the buckets to migrate and leave that one out"
+			}
+			return "", &RequestError{Msg: msg}
+		}
+	}
 
 	m.mu.Lock()
 	// Reject an obvious duplicate: the same source already migrating the same
@@ -218,6 +230,18 @@ func (m *Manager) Start(cfg StartConfig) (string, error) {
 
 	go m.run(ctx, src, job, concurrency)
 	return id, nil
+}
+
+// unusableBucketName says why a source bucket name cannot be a bucket here, or
+// returns "" when it can.
+func unusableBucketName(bucket string) string {
+	if !storage.IsSafeBucketName(bucket) {
+		return fmt.Sprintf("source bucket %q is not a usable name: it resolves outside the data directory", bucket)
+	}
+	if storage.IsReservedBucketName(bucket) {
+		return fmt.Sprintf("source bucket %q is not a usable name: a name starting with '.' or '_' is reserved for the server's own folders", bucket)
+	}
+	return ""
 }
 
 // sameBucketSet reports whether two bucket lists contain the same set of names.
@@ -269,8 +293,10 @@ func (m *Manager) run(ctx context.Context, src *Source, job *Job, concurrency in
 		// is the metadata store's, which does not apply the S3 naming rules that
 		// PUT /{bucket} does. A name like "../evil" used to reach the filesystem
 		// engine and create a directory outside the data directory.
-		if !storage.IsSafeBucketName(bucket) {
-			m.setError(job, fmt.Sprintf("source bucket %q is not a usable name: it resolves outside the data directory", bucket))
+		// Start refuses these already; this stays so no path can reach the
+		// engine with one.
+		if problem := unusableBucketName(bucket); problem != "" {
+			m.setError(job, problem)
 			return
 		}
 		if !m.store.BucketExists(bucket) {
@@ -567,8 +593,9 @@ func (m *Manager) ListJobs() []*Job {
 // engine. Keys are stored as paths, so "../victim/a.txt" landed in another
 // bucket, and a key under one of the engine's own directories (.vs/ versions,
 // .ec/ erasure shards, .multipart/ uploads) would overwrite its internal files.
+// A key that is not valid UTF-8 is refused too: its record could not keep it.
 func unsafeKey(key string) string {
-	return storage.KeyProblem(key)
+	return storage.NewKeyProblem(key)
 }
 
 // RequestError refuses the migration request itself (a bad endpoint, nothing

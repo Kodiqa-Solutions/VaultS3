@@ -185,14 +185,23 @@ func Evaluate(policies []Policy, action, resource string) bool {
 	return EvaluateWithContext(policies, action, resource, nil)
 }
 
-// matchesAny checks if the value matches any of the patterns.
+// matchesAny checks if the action matches any of the patterns. It is used for
+// Action and NotAction only.
 func matchesAny(patterns []string, value string) bool {
 	for _, p := range patterns {
-		if matchWildcard(p, value) {
+		if MatchAction(p, value) {
 			return true
 		}
 	}
 	return false
+}
+
+// MatchAction matches an Action pattern against an action name, ignoring
+// case, as AWS does: "s3:deleteobject" is s3:DeleteObject. Compared byte for
+// byte, a Deny written in another case never applied while the policy was
+// stored and attached without complaint. Resources stay case-sensitive.
+func MatchAction(pattern, action string) bool {
+	return matchWildcard(strings.ToLower(pattern), strings.ToLower(action))
 }
 
 // MatchWildcard matches an IAM-style pattern against a value, so bucket-policy

@@ -15,6 +15,7 @@ import (
 	"github.com/Kodiqa-Solutions/VaultS3/internal/bucketcrypto"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/config"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/erasure"
+	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/lambda"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metrics"
@@ -71,6 +72,8 @@ type APIHandler struct {
 	traceBroadcaster   *TraceBroadcaster
 	s3Auth             *s3auth.Authenticator
 	onReplication      ReplicationFunc
+	onNotification     ReplicationFunc                                                                   // bucket event notifications and the live event stream, as for S3 writes
+	onLambda           ReplicationFunc                                                                   // lambda triggers, as for S3 writes
 	beforeDelete       func(metadata.ObjectMeta)                                                         // sees the record of an unversioned object about to be deleted
 	reap               func(bucket, key, versionID string)                                               // nil single-node
 	replicatePlacement func(bucket, key, versionID, etag string, size int64)                             // nil single-node
@@ -237,6 +240,18 @@ func (h *APIHandler) SetReplicationFunc(fn ReplicationFunc) {
 	h.onReplication = fn
 }
 
+// SetNotificationFunc wires bucket event notifications, so a dashboard upload
+// or rollback sends the ObjectCreated event an S3 PUT sends. It never did.
+func (h *APIHandler) SetNotificationFunc(fn ReplicationFunc) {
+	h.onNotification = fn
+}
+
+// SetLambdaFunc wires lambda triggers, so a dashboard upload or rollback runs
+// the functions an S3 PUT runs. It never did.
+func (h *APIHandler) SetLambdaFunc(fn ReplicationFunc) {
+	h.onLambda = fn
+}
+
 // SetSearchIndex sets the search index for the API handler.
 func (h *APIHandler) SetSearchIndex(idx *search.Index) {
 	h.searchIndex = idx
@@ -322,6 +337,20 @@ func (h *APIHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
+	}
+
+	// The global blocklist applies to every console request, the login and
+	// OIDC endpoints and admin sessions included, the way the S3 path refuses
+	// even the admin key from a blocked address. Only non-admin sessions were
+	// checked before, so a blocked address could still guess the admin
+	// password here and use the whole admin console once it had it. An admin
+	// identity is what makes CheckIPAccess apply the blocklist alone: the
+	// allowlists stay for non-admin sessions, checked further down.
+	if h.s3Auth != nil {
+		if err := h.s3Auth.CheckIPAccess(&iam.Identity{IsAdmin: true}, iam.SourceIPOf(r.RemoteAddr)); err != nil {
+			writeError(w, http.StatusForbidden, "access denied: "+err.Error())
+			return
+		}
 	}
 
 	// Rate limit check (before auth to protect against brute force)

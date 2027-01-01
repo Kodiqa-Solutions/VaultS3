@@ -62,6 +62,18 @@ func validateObjectKey(key string) error {
 	return nil
 }
 
+// validateNewObjectKey is validateObjectKey for a key an upload is about to
+// store: it must also be valid UTF-8 (see storage.NewKeyProblem).
+func validateNewObjectKey(key string) error {
+	if err := validateObjectKey(key); err != nil {
+		return err
+	}
+	if msg := storage.NewKeyProblem(key); msg != "" {
+		return fmt.Errorf("%s", strings.ToLower(msg[:1])+msg[1:])
+	}
+	return nil
+}
+
 // ValidateWebhookURL checks that a URL is safe to call (prevents SSRF).
 //
 // The host is resolved and EVERY address it resolves to is checked. Only

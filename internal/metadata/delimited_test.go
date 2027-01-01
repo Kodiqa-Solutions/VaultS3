@@ -86,3 +86,38 @@ func keysOf(m []ObjectMeta) []string {
 	}
 	return out
 }
+
+// A start-after that is a common prefix, or a key inside one, means that
+// prefix was already listed: V1 sends a page's last common prefix back as its
+// marker. The prefix used to be listed again for every such marker, so a V1
+// client never got past it.
+func TestListLatestObjectsDelimitedStartAfterInsidePrefix(t *testing.T) {
+	s := newTestStore(t)
+	for _, k := range []string{"a.txt", "big/0", "big/1", "big/sub/x", "big0", "z.txt"} {
+		if err := s.PutObjectMeta(ObjectMeta{Bucket: "b", Key: k, Size: 1, LastModified: 1700000000}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sa := range []string{"big/", "big/0", "big/sub/x", "big/\xff"} {
+		objs, prefixes, _, _, err := s.ListLatestObjectsDelimited("b", "", "/", sa, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(prefixes) != 0 || len(objs) != 1 || objs[0].Key != "big0" {
+			t.Errorf("start-after %q: objects %v prefixes %v, want only big0", sa, keysOf(objs), prefixes)
+		}
+	}
+	// Under the prefix itself, a start-after inside the nested folder skips it.
+	objs, prefixes, _, _, err := s.ListLatestObjectsDelimited("b", "big/", "/", "big/sub/", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objs) != 0 || len(prefixes) != 0 {
+		t.Errorf("after big/sub/: objects %v prefixes %v, want none", keysOf(objs), prefixes)
+	}
+	// A start-after before the prefix still lists it.
+	_, prefixes, _, _, _ = s.ListLatestObjectsDelimited("b", "", "/", "a.txt", 1)
+	if len(prefixes) != 1 || prefixes[0].Prefix != "big/" {
+		t.Errorf("after a.txt: prefixes %v, want big/", prefixes)
+	}
+}

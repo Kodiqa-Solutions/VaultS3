@@ -3,6 +3,7 @@ package api
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -49,6 +50,7 @@ func newLoginThrottle() *loginThrottle {
 
 // blocked reports whether an address is currently locked out, and for how long.
 func (t *loginThrottle) blocked(ip string) (bool, time.Duration) {
+	ip = throttleKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	a := t.byIP[ip]
@@ -69,6 +71,7 @@ func (t *loginThrottle) blocked(ip string) (bool, time.Duration) {
 // fail records a failed attempt and locks the address out once it has used up
 // its allowance.
 func (t *loginThrottle) fail(ip string) {
+	ip = throttleKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
@@ -98,6 +101,7 @@ func (t *loginThrottle) fail(ip string) {
 
 // succeed clears an address's history after a correct login.
 func (t *loginThrottle) succeed(ip string) {
+	ip = throttleKey(ip)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.byIP, ip)
@@ -112,4 +116,25 @@ func clientIPOf(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// throttleKey is the bucket an address's failures are counted in. An IPv6
+// client usually holds a whole /64 and can send every request from a new
+// address in it, so counting per exact address gave it a fresh allowance every
+// ten guesses and the lockout never held. IPv6 addresses are counted per /64,
+// IPv4 ones (and IPv4 mapped into IPv6) per address as before.
+func throttleKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	p, err := addr.WithZone("").Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return p.String()
 }

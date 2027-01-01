@@ -47,6 +47,9 @@ func (h *ObjectHandler) PutObjectLegalHold(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if req.Status == "ON" && lockOnDeleteMarker(w, meta, versionID) {
+		return
+	}
 	meta.LegalHold = req.Status == "ON"
 
 	werr := h.saveRecord(meta)
@@ -143,6 +146,9 @@ func (h *ObjectHandler) PutObjectRetention(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	if !clearing && lockOnDeleteMarker(w, meta, versionID) {
+		return
+	}
 	if msg := retentionChangeRefused(meta, req.Mode, retainUntil, clearing, h.governanceBypass(r, bucket, key)); msg != "" {
 		writeS3Error(w, "AccessDenied", msg, http.StatusForbidden)
 		return
@@ -162,6 +168,28 @@ func (h *ObjectHandler) PutObjectRetention(w http.ResponseWriter, r *http.Reques
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// lockOnDeleteMarker refuses to put a retention or a legal hold on a delete
+// marker, as S3 does, and reports whether it answered. A marker has no data to
+// protect, and a lock on it only made the marker undeletable, so the object
+// could never be brought back. Naming the marker by version id is 405
+// MethodNotAllowed; without one the latest is a marker, so the object is gone
+// and the answer is 404 NoSuchKey, as for a GET. Turning a hold off and
+// removing a retention stay allowed, so a marker locked by an older release
+// can still be freed.
+func lockOnDeleteMarker(w http.ResponseWriter, meta *metadata.ObjectMeta, versionID string) bool {
+	if !meta.DeleteMarker {
+		return false
+	}
+	if versionID != "" {
+		w.Header().Set("x-amz-delete-marker", "true")
+		writeS3Error(w, "MethodNotAllowed", "The specified method is not allowed against a delete marker", http.StatusMethodNotAllowed)
+		return true
+	}
+	w.Header().Set("x-amz-delete-marker", "true")
+	writeS3Error(w, "NoSuchKey", "Object not found", http.StatusNotFound)
+	return true
 }
 
 // retentionChangeRefused says why a retention change is not allowed, or "" when

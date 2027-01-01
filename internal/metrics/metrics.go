@@ -37,6 +37,7 @@ type Collector struct {
 	// Per-bucket metrics
 	bucketMu      sync.RWMutex
 	bucketMetrics map[string]*bucketMetrics
+	bucketSwept   time.Time // last look for deleted buckets in a full table, under bucketMu
 
 	// sizes caches each bucket's size and object count. Computing them walks the
 	// bucket's directory, and /metrics is served without authentication, so
@@ -209,19 +210,46 @@ func (c *Collector) getBucketMetrics(bucket string) *bucketMetrics {
 		return bm
 	}
 
+	// Requests are counted before they are authenticated or the bucket is looked
+	// up, so a name is only given a slot once a bucket of that name exists.
+	// Otherwise anyone could fill the table with made-up names, and no real
+	// bucket would get counters until a restart. GetBucket is a local read; the
+	// store's BucketExists may wait for replication on a cluster.
+	if !c.bucketStored(bucket) {
+		return nil
+	}
+
 	c.bucketMu.Lock()
 	defer c.bucketMu.Unlock()
 	// Double-check after acquiring write lock
 	if bm, ok = c.bucketMetrics[bucket]; ok {
 		return bm
 	}
-	// Limit to prevent label explosion
+	// Limit to prevent label explosion. A deleted bucket gives its slot up; the
+	// sweep runs at most once a minute, so a server with more buckets than slots
+	// does not read every one of them on each request to the others.
+	if len(c.bucketMetrics) >= maxBucketMetrics && time.Since(c.bucketSwept) > time.Minute {
+		c.bucketSwept = time.Now()
+		for name := range c.bucketMetrics {
+			if !c.bucketStored(name) {
+				delete(c.bucketMetrics, name)
+			}
+		}
+	}
 	if len(c.bucketMetrics) >= maxBucketMetrics {
 		return nil
 	}
 	bm = &bucketMetrics{}
 	c.bucketMetrics[bucket] = bm
 	return bm
+}
+
+func (c *Collector) bucketStored(name string) bool {
+	if c.store == nil {
+		return true
+	}
+	_, err := c.store.GetBucket(name)
+	return err == nil
 }
 
 // RecordBucketRequest records a request for a specific bucket.

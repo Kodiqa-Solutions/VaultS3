@@ -91,11 +91,8 @@ func (f *forwardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if err == nil || attempt >= forwardRetries {
 			return resp, err
 		}
-		if !retryableForwardError(err) {
+		if !safeToReplay(req, err, body != nil && body.read) {
 			return resp, err
-		}
-		if body != nil && body.read {
-			return resp, err // upload already in flight, replaying would corrupt it
 		}
 		slog.Debug("proxy: retrying failed hop",
 			"method", req.Method, "path", req.URL.Path, "attempt", attempt, "error", err)
@@ -105,6 +102,35 @@ func (f *forwardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func hasBody(req *http.Request) bool {
 	return req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0
+}
+
+// safeToReplay reports whether a hop that failed with err may be sent again, to
+// the same peer or to another holder. bodyRead says whether any byte of the
+// request body was consumed: replaying then would send a truncated upload.
+//
+// A failed connect means nothing reached the peer, so any request may be sent
+// again. A connection that broke later (EOF, reset) is ambiguous: the peer may
+// have received and committed the request before it went away. net/http already
+// retries on its own a request it knows it never wrote, so in this layer the
+// ambiguous case is the only one left. Reads are harmless to repeat. A request
+// with a body is still safe while none of the body was read, because the peer
+// cannot store an upload it never received. A bodiless write (a DELETE without a
+// version, POST ?uploads, a zero length PUT on a versioned bucket) may already
+// be applied, and sending it again would add a delete marker, an orphan upload
+// or a version the client never asked for.
+func safeToReplay(req *http.Request, err error, bodyRead bool) bool {
+	if bodyRead || !retryableForwardError(err) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return hasBody(req)
 }
 
 // retryableForwardError reports whether an error means the peer never processed

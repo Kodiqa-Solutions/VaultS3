@@ -22,7 +22,24 @@ import (
 
 // Manager creates, inspects, and restores bucket snapshots.
 type Manager struct {
-	store metadata.StoreAPI
+	store    metadata.StoreAPI
+	onChange ChangeFunc
+}
+
+// ChangeFunc is told of each key a restore changed, with the arguments the
+// replication hook of the S3 and dashboard handlers takes. The version is the
+// one made current: the snapshot's version, or the new delete marker.
+type ChangeFunc func(eventType, bucket, key string, size int64, etag, versionID string)
+
+// SetChangeFunc sets the hook told of each key a restore changed. A restore
+// writes metadata only, so without it replication never heard of the change
+// and the other sites kept the newer versions and the keys the restore hid.
+func (m *Manager) SetChangeFunc(fn ChangeFunc) { m.onChange = fn }
+
+func (m *Manager) changed(eventType, bucket, key string, size int64, etag, versionID string) {
+	if m.onChange != nil {
+		m.onChange(eventType, bucket, key, size, etag, versionID)
+	}
 }
 
 func NewManager(store metadata.StoreAPI) *Manager {
@@ -205,16 +222,21 @@ func (m *Manager) Restore(bucket, id string) (*RestoreResult, error) {
 			continue
 		}
 		res.Reverted++
+		m.changed("s3:ObjectCreated:Put", bucket, e.Key, e.Size, e.ETag, want)
 	}
 	for _, o := range cur {
 		if inSnap[o.Key] || o.DeleteMarker {
 			continue
 		}
-		if err := m.hideBehindDeleteMarker(bucket, o); err != nil {
+		markerID, err := m.hideBehindDeleteMarker(bucket, o)
+		if err != nil {
 			res.fail(o.Key, err)
 			continue
 		}
 		res.Removed++
+		if markerID != "" {
+			m.changed("s3:ObjectRemoved:Delete", bucket, o.Key, 0, "", markerID)
+		}
 	}
 	if res.Failed > 0 {
 		return res, fmt.Errorf("%d of the bucket's keys could not be restored", res.Failed)
@@ -246,18 +268,21 @@ func versionMissing(err error) bool {
 //
 // The record is read now, not taken from the listing the restore began with:
 // a lock set on the object since would have been undone.
-func (m *Manager) hideBehindDeleteMarker(bucket string, listed metadata.ObjectMeta) error {
+//
+// It returns the new delete marker's version ID, or "" when the key was
+// already deleted and no marker was written.
+func (m *Manager) hideBehindDeleteMarker(bucket string, listed metadata.ObjectMeta) (string, error) {
 	defer storage.LockCommit(bucket, listed.Key)()
 	cur, err := m.store.GetObjectMetaConsistent(bucket, listed.Key)
 	if errors.Is(err, metadata.ErrRecordNotFound) {
-		return nil // deleted meanwhile
+		return "", nil // deleted meanwhile
 	}
 	if err != nil {
-		return fmt.Errorf("read the current version: %w", err)
+		return "", fmt.Errorf("read the current version: %w", err)
 	}
 	o := *cur
 	if o.DeleteMarker {
-		return nil
+		return "", nil
 	}
 	if o.VersionID == "" {
 		// Any other is marked by PutObjectVersion below.
@@ -265,7 +290,7 @@ func (m *Manager) hideBehindDeleteMarker(bucket string, listed metadata.ObjectMe
 		old.VersionID = "null"
 		old.IsLatest = false
 		if err := m.store.PutObjectVersion(old); err != nil {
-			return fmt.Errorf("demote current version: %w", err)
+			return "", fmt.Errorf("demote current version: %w", err)
 		}
 	}
 	dm := metadata.ObjectMeta{
@@ -273,12 +298,12 @@ func (m *Manager) hideBehindDeleteMarker(bucket string, listed metadata.ObjectMe
 		DeleteMarker: true, IsLatest: true, LastModified: time.Now().UTC().Unix(),
 	}
 	if err := m.store.PutObjectVersion(dm); err != nil {
-		return fmt.Errorf("write delete marker: %w", err)
+		return "", fmt.Errorf("write delete marker: %w", err)
 	}
 	if err := m.store.PutObjectMeta(dm); err != nil {
-		return fmt.Errorf("write delete marker: %w", err)
+		return "", fmt.Errorf("write delete marker: %w", err)
 	}
-	return nil
+	return dm.VersionID, nil
 }
 
 func snapshotID(bucket string, tsNanos int64, msg string) string {

@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -82,5 +84,49 @@ func TestHealthFailsWhenTheStoreDoesNotAnswer(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&calls); n != 1 {
 		t.Errorf("a stuck store was asked %d times, want one read in flight", n)
+	}
+}
+
+// Probes that overlap share one read of the store. Only the first of them got
+// its error, every other one was told the store was fine, so with a failing
+// store most of kubelet's, a load balancer's and the dashboard's probes saw 200.
+func TestEveryOverlappingProbeSeesAFailingStore(t *testing.T) {
+	const probes = 5
+	release := make(chan struct{})
+	probe := newStoreProbe(func() error { <-release; return errors.New("store is broken") }, 5*time.Second)
+	h := healthHandler(time.Now(), probe)
+
+	var started, done sync.WaitGroup
+	codes := make([]int, probes)
+	for i := 0; i < probes; i++ {
+		started.Add(1)
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			started.Done()
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/health", nil))
+			codes[i] = rr.Code
+		}()
+	}
+	started.Wait()
+	// Every probe is waiting on the one read once it holds the flight; give the
+	// last ones a moment to reach the select before the read returns.
+	for {
+		probe.mu.Lock()
+		inflight := probe.inflight != nil
+		probe.mu.Unlock()
+		if inflight {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	done.Wait()
+	for i, c := range codes {
+		if c != http.StatusServiceUnavailable {
+			t.Fatalf("probe %d got %d while the store fails, want 503 (all codes %v)", i, c, codes)
+		}
 	}
 }

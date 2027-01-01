@@ -27,6 +27,16 @@ type failingMetaStore struct {
 	failPut     bool
 	failDelete  bool
 	failVersion bool
+	// failDeleteVersion fails version deletes, as a shard with no leader does
+	// just after a node restart.
+	failDeleteVersion bool
+}
+
+func (f *failingMetaStore) DeleteObjectVersion(bucket, key, versionID string) error {
+	if f.failDeleteVersion {
+		return errNoLeader
+	}
+	return f.StoreAPI.DeleteObjectVersion(bucket, key, versionID)
 }
 
 func (f *failingMetaStore) PutObjectMeta(m metadata.ObjectMeta) error {

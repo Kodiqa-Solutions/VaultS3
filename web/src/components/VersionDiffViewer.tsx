@@ -60,62 +60,74 @@ export default function VersionDiffViewer({ bucket, objectKey, v1, v2, onClose }
             </div>
           )}
 
-          {diff && diff.isText && diff.lines && (
-            <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
-              <div className="px-3 py-1.5 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400">
-                Text Diff &middot; {diff.lines.length} lines
-              </div>
-              <pre className="text-xs font-mono overflow-auto max-h-[50vh]">
-                {diff.lines.map((line, i) => (
-                  <div
-                    key={i}
-                    className={`px-3 py-0.5 ${
-                      line.type === 'add'
-                        ? 'bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400'
-                        : line.type === 'remove'
-                        ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'
-                        : 'text-gray-700 dark:text-gray-300'
-                    }`}
-                  >
-                    <span className="select-none text-gray-400 dark:text-gray-500 w-5 inline-block">
-                      {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
-                    </span>
-                    {line.content}
-                  </div>
-                ))}
-              </pre>
-            </div>
-          )}
+          {diff && <DiffContent diff={diff} />}
+        </div>
+      </div>
+    </div>
+  )
+}
 
-          {diff && !diff.isText && (
-            <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
-              <div className="px-3 py-1.5 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400">
-                {t('versiondiff.binaryComparisonMetadataOnly')}
+// DiffContent renders a loaded diff. It is separate from the modal so a test can
+// render it without a server. A text diff shows its lines; both kinds show the
+// metadata table, which for a binary object is all there is to compare.
+export function DiffContent({ diff }: { diff: DiffResult }) {
+  const { t } = useI18n()
+  return (
+    <div className="space-y-4">
+      {diff.isText && (
+        <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
+          <div className="px-3 py-1.5 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400">
+            Text Diff &middot; {diff.lines.length} lines
+          </div>
+          <pre className="text-xs font-mono overflow-auto max-h-[50vh]">
+            {diff.lines.map((line, i) => (
+              <div
+                key={i}
+                className={`px-3 py-0.5 ${
+                  line.type === 'add'
+                    ? 'bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400'
+                    : line.type === 'remove'
+                    ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400'
+                    : 'text-gray-700 dark:text-gray-300'
+                }`}
+              >
+                <span className="select-none text-gray-400 dark:text-gray-500 w-5 inline-block">
+                  {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                </span>
+                {line.content}
               </div>
-              <div className="p-4">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-xs text-gray-500 dark:text-gray-400">
-                      <th className="pb-2">{t('versiondiff.property')}</th>
-                      <th className="pb-2">{t('versiondiff.versionA')}</th>
-                      <th className="pb-2">{t('versiondiff.versionB')}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="text-gray-700 dark:text-gray-300">
-                    {diff.metaA && diff.metaB && Object.keys(diff.metaA).map(k => (
-                      <tr key={k} className="border-t border-gray-100 dark:border-gray-700/50">
-                        <td className="py-1.5 font-mono text-xs text-gray-500 dark:text-gray-400">{k}</td>
-                        <td className="py-1.5 font-mono text-xs">{String(diff.metaA![k])}</td>
-                        <td className={`py-1.5 font-mono text-xs ${
-                          String(diff.metaA![k]) !== String(diff.metaB![k]) ? 'text-yellow-600 dark:text-yellow-400 font-medium' : ''
-                        }`}>{String(diff.metaB![k])}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+            ))}
+          </pre>
+        </div>
+      )}
+
+      <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden">
+        {!diff.isText && (
+          <div className="px-3 py-1.5 bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 text-xs text-gray-500 dark:text-gray-400">
+            {t('versiondiff.binaryComparisonMetadataOnly')}
+          </div>
+        )}
+        <div className="p-4">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-gray-500 dark:text-gray-400">
+                <th className="pb-2">{t('versiondiff.property')}</th>
+                <th className="pb-2">{t('versiondiff.versionA')}</th>
+                <th className="pb-2">{t('versiondiff.versionB')}</th>
+              </tr>
+            </thead>
+            <tbody className="text-gray-700 dark:text-gray-300">
+              {diff.meta.map(row => (
+                <tr key={row.property} className="border-t border-gray-100 dark:border-gray-700/50">
+                  <td className="py-1.5 font-mono text-xs text-gray-500 dark:text-gray-400">{row.property}</td>
+                  <td className="py-1.5 font-mono text-xs">{row.a}</td>
+                  <td className={`py-1.5 font-mono text-xs ${
+                    row.a !== row.b ? 'text-yellow-600 dark:text-yellow-400 font-medium' : ''
+                  }`}>{row.b}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

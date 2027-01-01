@@ -96,7 +96,7 @@ func reportApplyResult(t CommandType, index uint64, resp interface{}) {
 // this node's store.
 func isSemanticApplyError(err error) bool {
 	msg := strings.ToLower(err.Error())
-	for _, s := range []string{"not found", "already exists", "does not exist", "no such"} {
+	for _, s := range []string{"not found", "already exists", "does not exist", "no such", "not empty", "bucket delete in flight"} {
 		if strings.Contains(msg, s) {
 			return true
 		}
@@ -149,6 +149,18 @@ func (f *FSM) ApplyBatch(logs []*raft.Log) []interface{} {
 	}
 
 	for i := 0; i < len(logs); {
+		if batchable[i] != nil {
+			// Asked here, in log order, after every command before it has
+			// applied: a bucket created earlier in the same batch counts.
+			// Only object writes follow in a run, so no bucket is created or
+			// deleted between this check and the batch.
+			if err := f.refuseRecordWithoutBucket(batchable[i].Bucket); err != nil {
+				resps[i] = err
+				reportApplyResult(CmdPutObjectMeta, logs[i].Index, err)
+				i++
+				continue
+			}
+		}
 		if batchable[i] == nil {
 			if cmds[i] != nil {
 				resps[i] = f.applyCommand(*cmds[i], logs[i])
@@ -161,6 +173,9 @@ func (f *FSM) ApplyBatch(logs []*raft.Log) []interface{} {
 		j := i
 		metas := make([]metadata.ObjectMeta, 0, len(logs)-i)
 		for ; j < len(logs) && batchable[j] != nil; j++ {
+			if j > i && f.refuseRecordWithoutBucket(batchable[j].Bucket) != nil {
+				break // ends the run; it is refused on its own next
+			}
 			metas = append(metas, *batchable[j])
 		}
 		if err := f.store.PutObjectMetaBatch(metas); err != nil {
@@ -174,9 +189,41 @@ func (f *FSM) ApplyBatch(logs []*raft.Log) []interface{} {
 				reportApplyResult(CmdPutObjectMeta, logs[i+k].Index, resps[i+k])
 			}
 		}
+		for k := range metas {
+			if resps[i+k] == nil {
+				resps[i+k] = f.flagRecordAfterDeleteCheck(metas[k].Bucket, logs[i+k])
+			}
+		}
 		i = j
 	}
 	return resps
+}
+
+// refuseRecordWithoutBucket refuses an object record for a bucket that does not
+// exist, in the control group that holds both the buckets and, without
+// sharding, the object records. A bucket delete checks emptiness here and a PUT
+// through another node checks the bucket there, each before its own commit, so
+// a record could land after the delete, be answered 200 and be lost with the
+// bucket, or turn up in a bucket created later under the same name. Decided
+// from the log alone, so every node refuses the same records. A shard has no
+// buckets to look at and relies on flagRecordAfterDeleteCheck instead.
+func (f *FSM) refuseRecordWithoutBucket(bucket string) error {
+	if f.objectsOnly || f.store.BucketExists(bucket) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", metadata.ErrNoSuchBucket, bucket)
+}
+
+// flagRecordAfterDeleteCheck answers a record a shard stored shortly after a
+// bucket delete found the bucket empty with metadata.ErrBucketDeleteInFlight,
+// so the writer checks with the control group whether the bucket survived
+// before it reports success. The record itself is kept: the delete may still
+// fail, or the bucket may have been created again since.
+func (f *FSM) flagRecordAfterDeleteCheck(bucket string, l *raft.Log) error {
+	if !f.objectsOnly {
+		return nil
+	}
+	return f.store.BucketDeleteRecordCheck(bucket, applyTime(0, l))
 }
 
 // applyShardMap commits a metadata shard assignment, refusing any change to the
@@ -349,11 +396,22 @@ func (f *FSM) applyCommand(cmd Command, l *raft.Log) interface{} {
 		return f.store.DeleteBucketTags(p.Bucket)
 
 	case CmdDeleteBucketObjectMeta:
-		var p struct{ Bucket string }
+		var p struct {
+			Bucket string
+			// BucketCreatedAt (unix nano) names the bucket the delete checked,
+			// set by a sharded proposer from its control store. Absent from
+			// an older proposer.
+			BucketCreatedAt int64
+		}
 		if err := json.Unmarshal(cmd.Data, &p); err != nil {
 			return err
 		}
-		return f.store.DeleteBucketObjectMeta(p.Bucket)
+		if f.objectsOnly {
+			// A shard notes the check, so records committed after it are
+			// flagged (see flagRecordAfterDeleteCheck).
+			return f.store.DeleteEmptyBucketObjectMetaAt(p.Bucket, applyTime(0, l), p.BucketCreatedAt)
+		}
+		return f.store.DeleteEmptyBucketObjectMeta(p.Bucket)
 
 	case CmdSetBucketVersioning:
 		var p struct {
@@ -518,7 +576,13 @@ func (f *FSM) applyCommand(cmd Command, l *raft.Log) interface{} {
 		if err := json.Unmarshal(cmd.Data, &p); err != nil {
 			return err
 		}
-		return f.store.PutObjectMeta(p)
+		if err := f.refuseRecordWithoutBucket(p.Bucket); err != nil {
+			return err
+		}
+		if err := f.store.PutObjectMeta(p); err != nil {
+			return err
+		}
+		return f.flagRecordAfterDeleteCheck(p.Bucket, l)
 
 	case CmdDeleteObjectMeta:
 		var p struct {
@@ -546,7 +610,13 @@ func (f *FSM) applyCommand(cmd Command, l *raft.Log) interface{} {
 		if err := json.Unmarshal(cmd.Data, &p); err != nil {
 			return err
 		}
-		return f.store.PutObjectVersion(p)
+		if err := f.refuseRecordWithoutBucket(p.Bucket); err != nil {
+			return err
+		}
+		if err := f.store.PutObjectVersion(p); err != nil {
+			return err
+		}
+		return f.flagRecordAfterDeleteCheck(p.Bucket, l)
 
 	case CmdDeleteObjectVersion:
 		var p struct {

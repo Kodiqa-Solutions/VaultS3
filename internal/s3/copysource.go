@@ -103,7 +103,7 @@ func (h *ObjectHandler) openCopySource(w http.ResponseWriter, r *http.Request, s
 	var meta *metadata.ObjectMeta
 	var err error
 	if src.versionID != "" {
-		meta, err = h.store.GetObjectVersion(src.bucket, src.key, src.versionID)
+		meta, err = h.versionRecord(src.bucket, src.key, src.versionID)
 		if err != nil && src.versionID == nullVersionID {
 			// An object written before versioning was turned on is the null
 			// version, recorded only in the latest pointer.

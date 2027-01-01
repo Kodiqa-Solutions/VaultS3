@@ -155,7 +155,7 @@ func TestFUSEReadReturnsAnErrnoForAnErrorAnswer(t *testing.T) {
 		if _, errno := denied.Read(context.Background(), make([]byte, 10), 0); errno != syscall.EACCES {
 			t.Errorf("cache=%v: denied read errno=%v, want EACCES", withCache, errno)
 		}
-		if withCache && cache.Get("b", "k", 0) != nil {
+		if withCache && cache.Get("b", "k", "", 0) != nil {
 			t.Error("an error answer was cached as file data")
 		}
 	}

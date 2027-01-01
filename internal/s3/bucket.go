@@ -3,8 +3,10 @@ package s3
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -170,12 +172,28 @@ func (h *BucketHandler) CreateBucket(w http.ResponseWriter, r *http.Request, buc
 	w.WriteHeader(http.StatusOK)
 }
 
+// bucketDeletePatience is how long a bucket delete waits for writes committing
+// in the bucket to end. A variable for tests.
+var bucketDeletePatience = 10 * time.Second
+
 // DeleteBucket handles DELETE /{bucket}.
 func (h *BucketHandler) DeleteBucket(w http.ResponseWriter, r *http.Request, bucket string) {
 	if !h.store.BucketExists(bucket) {
 		writeS3Error(w, "NoSuchBucket", "Bucket does not exist", http.StatusNotFound)
 		return
 	}
+
+	// No write commits in the bucket on this node from the emptiness check to
+	// the end of the delete, and one that waited finds the bucket gone (see
+	// storage.LockBucketDelete). A PUT committing in between used to be answered
+	// 200 and then wiped, or to leave its record and file behind for a bucket
+	// created later under the same name.
+	unlockGate, ok := storage.LockBucketDelete(bucket, bucketDeletePatience)
+	if !ok {
+		writeS3Error(w, "OperationAborted", "Objects are being written to the bucket, please retry", http.StatusConflict)
+		return
+	}
+	defer unlockGate()
 
 	// A bucket is empty only when the metadata store holds no object, version
 	// or delete marker for it AND nothing is left on disk. The disk walk
@@ -192,6 +210,12 @@ func (h *BucketHandler) DeleteBucket(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 	objects, _, err := h.engine.ListObjects(bucket, "", "", 1)
+	if errors.Is(err, fs.ErrNotExist) {
+		// No folder here holds nothing. On a cluster the folder is made only
+		// on the node that created the bucket and on those a write landed on,
+		// so a delete served by another node found none and answered 500.
+		objects, err = nil, nil
+	}
 	if err != nil {
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
@@ -202,18 +226,17 @@ func (h *BucketHandler) DeleteBucket(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 
-	if err := h.engine.DeleteBucketDir(bucket); err != nil {
-		slog.Error("internal error", "error", err)
-		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
-		return
-	}
-
 	// Two phases, object metadata first. With sharded metadata a bucket's object
 	// records live in the shard that owns the bucket rather than beside the
 	// bucket record, so removing the bucket while that shard is unreachable
 	// would leave records nothing owns, which a bucket recreated under the same
 	// name would then inherit (issue #50).
 	if err := h.store.DeleteBucketObjectMeta(bucket); err != nil {
+		if metadata.IsBucketNotEmpty(err) {
+			// Written through another node after the check above.
+			writeS3Error(w, "BucketNotEmpty", "Bucket is not empty", http.StatusConflict)
+			return
+		}
 		slog.Error("could not clear a bucket's object metadata before deleting it",
 			"bucket", bucket, "error", err)
 		writeS3Error(w, "ServiceUnavailable",
@@ -221,9 +244,22 @@ func (h *BucketHandler) DeleteBucket(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 	if err := h.store.DeleteBucket(bucket); err != nil {
+		if metadata.IsBucketNotEmpty(err) {
+			writeS3Error(w, "BucketNotEmpty", "Bucket is not empty", http.StatusConflict)
+			return
+		}
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
+	}
+
+	// The folder goes last. The metadata steps above can still refuse the
+	// delete (a write committed through another node), and removing it first
+	// destroyed this node's files of a bucket that went on to exist. Once the
+	// bucket is gone, a folder that could not be removed holds nothing the
+	// server serves, so the delete stands and the failure is logged.
+	if err := h.engine.DeleteBucketDir(bucket); err != nil {
+		slog.Error("bucket deleted, but its folder could not be removed", "bucket", bucket, "error", err)
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -264,6 +300,13 @@ func (h *BucketHandler) PutBucketPolicy(w http.ResponseWriter, r *http.Request, 
 		writeS3Error(w, "MalformedPolicy", "Policy has invalid elements: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	// BlockPublicPolicy refuses a public policy, as AWS does. It was only
+	// read when serving, so the policy was stored and kept waiting: turning
+	// the block off published the bucket at once, with no second request.
+	if h.policyBlockedAsPublic(bucket, body) {
+		writeS3Error(w, "AccessDenied", "Access Denied: Public Access Block BlockPublicPolicy refuses a public bucket policy", http.StatusForbidden)
+		return
+	}
 
 	if err := h.store.PutBucketPolicy(bucket, body); err != nil {
 		slog.Error("internal error", "error", err)
@@ -272,6 +315,17 @@ func (h *BucketHandler) PutBucketPolicy(w http.ResponseWriter, r *http.Request, 
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// policyBlockedAsPublic reports that the bucket's Public Access Block has
+// BlockPublicPolicy on and the policy would grant something to everyone
+// (metadata.BucketPolicyIsPublic).
+func (h *BucketHandler) policyBlockedAsPublic(bucket string, policy []byte) bool {
+	pab, err := h.store.GetPublicAccessBlock(bucket)
+	if err != nil || pab == nil || !pab.BlockPublicPolicy {
+		return false
+	}
+	return metadata.BucketPolicyIsPublic(policy)
 }
 
 // GetBucketPolicy handles GET /{bucket}?policy.
@@ -629,6 +683,21 @@ func (h *BucketHandler) PutBucketVersioning(w http.ResponseWriter, r *http.Reque
 	if req.Status != "Enabled" && req.Status != "Suspended" {
 		writeS3Error(w, "IllegalVersioningConfigurationException", "Status must be Enabled or Suspended", http.StatusBadRequest)
 		return
+	}
+	// Object Lock needs versioning, as S3 has it. A suspended lock bucket
+	// replaced its null version in place and a plain DELETE destroyed an
+	// unlocked object outright, where the owner had asked for WORM.
+	if req.Status == "Suspended" {
+		info, err := h.store.GetBucket(bucket)
+		if err != nil {
+			slog.Error("internal error", "error", err)
+			writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
+			return
+		}
+		if info.ObjectLockEnabled {
+			writeS3Error(w, "InvalidBucketState", "An Object Lock configuration is present on this bucket, so the versioning state cannot be changed.", http.StatusConflict)
+			return
+		}
 	}
 
 	if err := h.store.SetBucketVersioning(bucket, req.Status); err != nil {
@@ -1052,15 +1121,28 @@ func (h *BucketHandler) PutBucketEncryption(w http.ResponseWriter, r *http.Reque
 	// replaced its key with a new one and left every object encrypted before
 	// that permanently unreadable. The key material is carried over, so the
 	// call only changes what it names.
+	//
+	// The read and the write hold the bucket's key lock, and on a cluster the
+	// read comes after catching up with the leader. Otherwise a rotate that
+	// committed between them, here or through another node, was written over
+	// with the older record and its new key, which objects were already sealed
+	// with, was gone.
 	next := metadata.BucketEncryptionConfig{
 		SSEAlgorithm: rule.DefaultEncryption.SSEAlgorithm,
 		KMSKeyID:     rule.DefaultEncryption.KMSKeyID,
+	}
+	unlockKeys := bucketcrypto.LockKeys(bucket)
+	if !h.catchUpKeys(w) {
+		unlockKeys()
+		return
 	}
 	if prev, err := h.store.GetEncryptionConfig(bucket); err == nil && prev != nil {
 		next.KeyVersion = prev.KeyVersion
 		next.WrappedDEKs = prev.WrappedDEKs
 	}
-	if err := h.store.PutEncryptionConfig(bucket, next); err != nil {
+	err := h.store.PutEncryptionConfig(bucket, next)
+	unlockKeys()
+	if err != nil {
 		slog.Error("internal error", "error", err)
 		writeS3Error(w, "InternalError", "An internal error occurred", http.StatusInternalServerError)
 		return
@@ -1089,6 +1171,20 @@ func (h *BucketHandler) PutBucketEncryption(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// catchUpKeys brings a cluster node up to the leader before its encryption
+// record is read and written back, and answers 503 when it cannot. It does
+// nothing on a single node.
+func (h *BucketHandler) catchUpKeys(w http.ResponseWriter) bool {
+	if b, ok := h.store.(interface{ ReadBarrier() error }); ok {
+		if err := b.ReadBarrier(); err != nil {
+			slog.Warn("s3: could not catch up with the cluster before an encryption change", "error", err)
+			writeS3Error(w, "ServiceUnavailable", "The encryption configuration could not be read, please retry", http.StatusServiceUnavailable)
+			return false
+		}
+	}
+	return true
 }
 
 // GetBucketEncryption handles GET /{bucket}?encryption.
@@ -1135,6 +1231,14 @@ func (h *BucketHandler) DeleteBucketEncryption(w http.ResponseWriter, r *http.Re
 	// whole record did, so this call crypto-shredded the bucket. On AWS the
 	// objects stay readable, and here too the keys are kept with the algorithm
 	// cleared. Destroying them is the explicit crypto-shred operation.
+	//
+	// Under the bucket's key lock, after catching up, for the same reason as
+	// PutBucketEncryption: a key provisioned or rotated between the read and
+	// the write was dropped with the record written back, or deleted with it.
+	defer bucketcrypto.LockKeys(bucket)()
+	if !h.catchUpKeys(w) {
+		return
+	}
 	cfg, err := h.store.GetEncryptionConfig(bucket)
 	if err == nil && cfg != nil && len(cfg.WrappedDEKs) > 0 {
 		cfg.SSEAlgorithm = ""

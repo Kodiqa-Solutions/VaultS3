@@ -73,7 +73,11 @@ type TriggerManager struct {
 	workerCh        chan triggerJob
 	wg              sync.WaitGroup
 	maxResponseSize int64
+	maxBodySize     int64
 	maxWorkers      int
+	// bodyDropWarned holds the IDs of triggers already reported for an
+	// object too large to send with its body.
+	bodyDropWarned sync.Map
 }
 
 // NewTriggerManager creates a new trigger manager.
@@ -88,6 +92,7 @@ func NewTriggerManager(store metadata.StoreAPI, engine storage.Engine, cfg confi
 		client:          newFunctionClient(time.Duration(cfg.TimeoutSecs)*time.Second, false),
 		workerCh:        make(chan triggerJob, cfg.QueueSize),
 		maxResponseSize: cfg.MaxResponseSize,
+		maxBodySize:     cfg.MaxBodySize,
 		maxWorkers:      cfg.MaxWorkers,
 	}
 }
@@ -158,6 +163,34 @@ func (m *TriggerManager) Dispatch(bucket, key, eventType string, size int64, eta
 	}
 }
 
+// defaultMaxBodySize is the server's body cap when the config sets none.
+const defaultMaxBodySize = 10 << 20
+
+func (m *TriggerManager) bodyCap() int64 {
+	if m.maxBodySize > 0 {
+		return m.maxBodySize
+	}
+	return defaultMaxBodySize
+}
+
+// openBody opens the data of the version the event names. In a bucket with
+// versioning the versions live only in the version folder, so the plain path
+// held the object from before versioning or nothing, and the function got
+// other bytes than the ETag and version in its event say.
+func (m *TriggerManager) openBody(job triggerJob) (io.ReadCloser, error) {
+	if job.versionID == "" {
+		r, _, err := m.engine.GetObject(job.bucket, job.key)
+		return r, err
+	}
+	r, _, err := m.engine.GetObjectVersion(job.bucket, job.key, job.versionID)
+	if err != nil && job.versionID == "null" {
+		// An object from before versioning is the null version at the plain
+		// path, as the S3 handler reads it.
+		r, _, err = m.engine.GetObject(job.bucket, job.key)
+	}
+	return r, err
+}
+
 func (m *TriggerManager) executeTrigger(job triggerJob) {
 	event := S3Event{
 		Records: []S3EventRecord{{
@@ -185,8 +218,23 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 		if maxBody <= 0 {
 			maxBody = 1 << 20 // 1MB default
 		}
-		if job.size <= maxBody {
-			reader, _, err := m.engine.GetObject(job.bucket, job.key)
+		// The trigger's limit is the bucket owner's choice, so the server's
+		// own cap bounds it: the body is buffered several times per worker.
+		limit := m.bodyCap()
+		if maxBody > limit {
+			maxBody = limit
+		}
+		if job.size > maxBody {
+			// The function gets the event without the body it was set up to
+			// receive. Said once per trigger, so a stream of large uploads
+			// does not flood the log.
+			if _, seen := m.bodyDropWarned.LoadOrStore(job.trigger.ID, true); !seen {
+				slog.Warn("lambda trigger has include_body set, but the object is larger than the body cap, so it is sent without its body; raise max_body_size (the trigger's, and lambda.max_body_size, which bounds it) to include it. Reported once per trigger",
+					"trigger_id", job.trigger.ID, "bucket", job.bucket, "key", job.key,
+					"size", job.size, "cap", maxBody, "server_cap", limit)
+			}
+		} else {
+			reader, err := m.openBody(job)
 			if err == nil {
 				data, err := io.ReadAll(io.LimitReader(reader, maxBody+1))
 				reader.Close()
@@ -236,7 +284,7 @@ func (m *TriggerManager) executeTrigger(job triggerJob) {
 
 		// The same key check as every other write: ".." and "./" segments
 		// and the server's own folders. "./doc" overwrote doc, past its lock.
-		if msg := storage.KeyProblem(outputKey); msg != "" {
+		if msg := storage.NewKeyProblem(outputKey); msg != "" {
 			slog.Error("lambda output key refused", "trigger_id", job.trigger.ID, "key", outputKey, "reason", msg)
 			return
 		}

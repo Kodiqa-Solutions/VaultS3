@@ -220,8 +220,45 @@ func HasHeader(data []byte) bool {
 	return len(data) >= len(magic) && string(data[:len(magic)]) == string(magic)
 }
 
-// EnableBucket gives a bucket a fresh DEK (v1) if it has none.
+// keyLocks serializes the changes of one bucket's key configuration on this
+// node. Every change reads the whole record, edits it and writes it back, so
+// two at once (a double click on rotate, a rotate next to a PutBucketEncryption)
+// each wrote the record they had read, and the second one replaced a data key
+// the first had just stored and objects were already sealed with. Striped, so
+// the table never grows with the number of buckets.
+var keyLocks [64]sync.Mutex
+
+// LockKeys takes the lock that every change of a bucket's encryption record on
+// this node holds, from reading the record to writing it back. EnableBucket,
+// Rotate and ShredBucket take it themselves; a caller that edits the record
+// directly (the S3 encryption handlers) takes it around its own read and
+// write, and must not call those methods while holding it.
+func LockKeys(bucket string) (unlock func()) {
+	var h uint32 = 2166136261
+	for i := 0; i < len(bucket); i++ {
+		h = (h ^ uint32(bucket[i])) * 16777619
+	}
+	l := &keyLocks[h%uint32(len(keyLocks))]
+	l.Lock()
+	return l.Unlock
+}
+
+// catchUp brings the key store up to date before a change is decided on it,
+// when the store can (a cluster follower reads its own copy, which can lag a
+// rotate made a moment earlier through another node).
+func (m *Manager) catchUp() error {
+	if c, ok := m.keys.(interface{ CatchUp() error }); ok {
+		return c.CatchUp()
+	}
+	return nil
+}
+
+// EnableBucket gives a bucket a fresh DEK if it has none.
 func (m *Manager) EnableBucket(bucket string) error {
+	defer LockKeys(bucket)()
+	if err := m.catchUp(); err != nil {
+		return err
+	}
 	if _, _, ok := m.keys.Current(bucket); ok {
 		return nil
 	}
@@ -231,6 +268,10 @@ func (m *Manager) EnableBucket(bucket string) error {
 // Rotate generates the next DEK version, retaining old versions so existing
 // objects still decrypt.
 func (m *Manager) Rotate(bucket string) error {
+	defer LockKeys(bucket)()
+	if err := m.catchUp(); err != nil {
+		return err
+	}
 	v, _, ok := m.keys.Current(bucket)
 	if !ok {
 		return m.newVersion(bucket, 1)
@@ -238,7 +279,19 @@ func (m *Manager) Rotate(bucket string) error {
 	return m.newVersion(bucket, v+1)
 }
 
+// newVersion stores a fresh DEK under the first version from version up that
+// the bucket does not hold yet. A version that exists is never replaced: after
+// DeleteBucketEncryption the bucket has no current key but keeps every old one
+// for the objects sealed with them, and enabling or rotating from there used
+// to write a new key over version 1, so those objects could never be read
+// again. The caller holds LockKeys.
 func (m *Manager) newVersion(bucket string, version int) error {
+	for {
+		if _, exists := m.keys.Get(bucket, version); !exists {
+			break
+		}
+		version++
+	}
 	dek, err := randomBytes(32)
 	if err != nil {
 		return err
@@ -259,6 +312,12 @@ func (m *Manager) newVersion(bucket string, version int) error {
 // node at once. Other nodes stop using the key on their next lookup, because
 // dek checks the key store on every use rather than trusting its cache.
 func (m *Manager) ShredBucket(bucket string) error {
+	// Under the key lock: a rotate that had read the record before the shred
+	// wrote it back afterwards, keys included, and undid the shred.
+	defer LockKeys(bucket)()
+	if err := m.catchUp(); err != nil {
+		return err
+	}
 	m.cacheEvict(bucket)
 	return m.keys.Delete(bucket)
 }

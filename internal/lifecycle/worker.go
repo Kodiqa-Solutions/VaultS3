@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/metadata"
@@ -25,6 +27,9 @@ type Worker struct {
 	// the data are stranded forever. Same leak as the multi-object delete had
 	// (issue #47). Best-effort; correctness comes from metadata being authoritative.
 	reap func(bucket, key, versionID string)
+	// versionedExpiryWarned holds the bucket and rule pairs already reported
+	// by warnVersionedExpiry.
+	versionedExpiryWarned sync.Map
 }
 
 // SetReaper wires the cluster hook that drops an expired object's data on the
@@ -84,6 +89,30 @@ func matchRule(rule *metadata.LifecycleRule, meta *metadata.ObjectMeta) bool {
 	return true
 }
 
+// warnVersionedExpiry logs, once per bucket and rule, that an Enabled rule
+// with Expiration matches an object written while versioning was Enabled,
+// which Expiration does not act on. It runs inside the store walk, so it
+// makes no store call.
+func (w *Worker) warnVersionedExpiry(cfg *metadata.LifecycleConfig, meta *metadata.ObjectMeta) {
+	if meta.DeleteMarker {
+		return
+	}
+	for i := range cfg.Rules {
+		rule := &cfg.Rules[i]
+		if rule.Status != "Enabled" || rule.ExpirationDays <= 0 || !matchRule(rule, meta) {
+			continue
+		}
+		id := rule.ID
+		if id == "" {
+			id = "#" + strconv.Itoa(i+1)
+		}
+		if _, seen := w.versionedExpiryWarned.LoadOrStore(meta.Bucket+"\x00"+id, true); !seen {
+			slog.Warn("lifecycle rule's Expiration does not apply to versioned objects in this bucket: objects written while versioning is Enabled are kept; use NoncurrentVersionExpiration for older versions, or delete current versions yourself",
+				"bucket", meta.Bucket, "rule", id, "expiration_days", rule.ExpirationDays, "example_key", meta.Key)
+		}
+	}
+}
+
 func (w *Worker) scan() {
 	now := time.Now().UTC().Unix()
 
@@ -137,7 +166,13 @@ func (w *Worker) scan() {
 		if !ok {
 			return true
 		}
+		// Expiration leaves objects written while versioning is Enabled
+		// alone. S3 would hide them behind a delete marker, but rules stored
+		// before have never done that here, and starting to would make whole
+		// buckets look deleted right after an upgrade. The rule is reported
+		// instead, so it does not look as if it worked.
 		if vs == "Enabled" && meta.VersionID != "" {
+			w.warnVersionedExpiry(cfg, &meta)
 			return true
 		}
 		for i := range cfg.Rules {
@@ -206,12 +241,19 @@ func (w *Worker) scan() {
 				})
 
 				// Find noncurrent versions (not the latest)
+				// A version becomes noncurrent when the next newer one is
+				// written, so its noncurrent age counts from then, as on S3.
+				// Counted from its own write time, an object that Expiration
+				// had just hidden behind a delete marker was destroyed in the
+				// same pass, the moment it became noncurrent.
 				var noncurrent []metadata.ObjectMeta
+				var noncurrentSince []int64
 				for j, v := range versions {
 					if j == 0 {
 						continue // latest
 					}
 					noncurrent = append(noncurrent, v)
+					noncurrentSince = append(noncurrentSince, versions[j-1].LastModified)
 				}
 
 				// A version is deleted at most once per pass, even when it is
@@ -221,8 +263,8 @@ func (w *Worker) scan() {
 				// Noncurrent version expiration by age
 				if hasNoncurrentExpiry {
 					cutoff := now - int64(rule.NoncurrentVersionExpirationDays)*86400
-					for _, v := range noncurrent {
-						if v.LastModified < cutoff && !gone[v.VersionID] && w.expireVersion(v, now) {
+					for j, v := range noncurrent {
+						if noncurrentSince[j] < cutoff && !gone[v.VersionID] && w.expireVersion(v, now) {
 							gone[v.VersionID] = true
 							noncurrentExpired++
 						}
@@ -336,28 +378,36 @@ func (w *Worker) expireCurrent(snap metadata.ObjectMeta, versioning string, now 
 	if locked(cur, now) {
 		return false
 	}
+	// The versioning was read before the scan, which can take long. Turned on
+	// since, the unversioned branch below destroyed an object S3 keeps as the
+	// null version behind a delete marker. Read again here, under the commit
+	// lock and after the consistent read above has caught up with the
+	// cluster, a change leaves the object for the next run, which sees the
+	// new state. Writers take the same lock, so one after this point finds
+	// the object already expired.
+	if vs, err := w.store.GetBucketVersioning(snap.Bucket); err != nil || vs != versioning {
+		return false
+	}
 
 	switch versioning {
 	case "Enabled", "Suspended":
 		markerID := metadata.NewVersionID(cur.VersionID)
 		var demote *metadata.ObjectMeta
+		plainNull := false // a replaced pre-versioning object, whose bytes go after the marker
 		if versioning == "Suspended" && (cur.VersionID == "" || cur.VersionID == "null") {
 			// The null version is replaced, data included.
 			markerID = "null"
-			if err := w.deleteVersionData(cur.Bucket, cur.Key, "null"); err != nil && !os.IsNotExist(err) {
-				slog.Error("lifecycle error deleting object", "bucket", cur.Bucket, "key", cur.Key, "error", err)
-				return false
-			}
-			if cur.VersionID == "" {
-				if err := w.deleteData(cur.Bucket, cur.Key); err != nil && !os.IsNotExist(err) {
-					slog.Error("lifecycle error deleting object", "bucket", cur.Bucket, "key", cur.Key, "error", err)
-					return false
-				}
-			}
+			// The record goes before the bytes, which go only once nothing
+			// names them (see expireVersion). A pre-versioning object is named
+			// by the latest pointer until the marker below replaces it.
 			if err := w.store.DeleteObjectVersion(cur.Bucket, cur.Key, "null"); err != nil {
 				slog.Error("lifecycle error deleting object", "bucket", cur.Bucket, "key", cur.Key, "error", err)
 				return false
 			}
+			if err := w.deleteVersionData(cur.Bucket, cur.Key, "null"); err != nil && !os.IsNotExist(err) {
+				slog.Warn("lifecycle: could not remove the data of an expired object, left for the reclaim scan", "bucket", cur.Bucket, "key", cur.Key, "error", err)
+			}
+			plainNull = cur.VersionID == ""
 		} else if cur.VersionID == "" {
 			// The object stays as a noncurrent version: PutObjectVersion marks
 			// it so below. One written before versioning was turned on has no
@@ -390,19 +440,26 @@ func (w *Worker) expireCurrent(snap metadata.ObjectMeta, versioning string, now 
 			slog.Error("lifecycle error writing delete marker", "bucket", cur.Bucket, "key", cur.Key, "error", err)
 			return false
 		}
+		if plainNull {
+			if err := w.deleteData(cur.Bucket, cur.Key); err != nil && !os.IsNotExist(err) {
+				slog.Warn("lifecycle: could not remove the data of an expired object, left for the reclaim scan", "bucket", cur.Bucket, "key", cur.Key, "error", err)
+			}
+			w.reapElsewhere(cur.Bucket, cur.Key, "")
+		}
 		if markerID == "null" {
 			w.reapElsewhere(cur.Bucket, cur.Key, "null")
 		}
 		return true
 	}
 
-	if err := w.deleteData(cur.Bucket, cur.Key); err != nil {
-		slog.Error("lifecycle error deleting object", "bucket", cur.Bucket, "key", cur.Key, "error", err)
-		return false
-	}
+	// The record goes first: a failed metadata delete then leaves the object
+	// whole for the next run, rather than listed with its data gone.
 	if err := w.store.DeleteObjectMeta(cur.Bucket, cur.Key); err != nil {
 		slog.Error("lifecycle error deleting object metadata", "bucket", cur.Bucket, "key", cur.Key, "error", err)
 		return false
+	}
+	if err := w.deleteData(cur.Bucket, cur.Key); err != nil && !os.IsNotExist(err) {
+		slog.Warn("lifecycle: could not remove the data of an expired object, left for the reclaim scan", "bucket", cur.Bucket, "key", cur.Key, "error", err)
 	}
 	w.reapElsewhere(cur.Bucket, cur.Key, "")
 	return true
@@ -446,10 +503,17 @@ func (w *Worker) expireVersion(v metadata.ObjectMeta, now int64) bool {
 	if lerr == nil && latest != nil && latest.VersionID == v.VersionID {
 		return false
 	}
+	// The record goes before the bytes. Removing the bytes first left, when
+	// the metadata delete then failed (a shard with no leader), a version that
+	// listed and answered HEAD with its data gone for good. Bytes a failure
+	// leaves behind are an orphan the reclaim scan deletes.
+	if err := w.store.DeleteObjectVersion(v.Bucket, v.Key, v.VersionID); err != nil {
+		slog.Error("lifecycle error deleting noncurrent version", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
+		return false
+	}
 	if !cur.DeleteMarker {
 		if err := w.deleteVersionData(v.Bucket, v.Key, v.VersionID); err != nil && !os.IsNotExist(err) {
-			slog.Error("lifecycle error deleting noncurrent version", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
-			return false
+			slog.Warn("lifecycle: could not remove the data of an expired version, left for the reclaim scan", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
 		}
 		// A null version written before versioning was turned on keeps its
 		// bytes at the ordinary object path, which DeleteObjectVersion does not
@@ -458,15 +522,10 @@ func (w *Worker) expireVersion(v metadata.ObjectMeta, now int64) bool {
 		if v.VersionID == "null" {
 			if lerr != nil || latest == nil || latest.VersionID != "" {
 				if err := w.deleteData(v.Bucket, v.Key); err != nil && !os.IsNotExist(err) {
-					slog.Error("lifecycle error deleting noncurrent version", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
-					return false
+					slog.Warn("lifecycle: could not remove the data of an expired version, left for the reclaim scan", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
 				}
 			}
 		}
-	}
-	if err := w.store.DeleteObjectVersion(v.Bucket, v.Key, v.VersionID); err != nil {
-		slog.Error("lifecycle error deleting noncurrent version", "bucket", v.Bucket, "key", v.Key, "version", v.VersionID, "error", err)
-		return false
 	}
 	w.reapElsewhere(v.Bucket, v.Key, v.VersionID)
 	return true

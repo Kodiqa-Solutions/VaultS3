@@ -60,6 +60,32 @@ func (h *Handler) serveWebsite(w http.ResponseWriter, r *http.Request, bucket, k
 	io.Copy(w, reader)
 }
 
+// websiteOpenToAnonymous reports whether an unsigned website request for key
+// may be served. A website configuration publishes the bucket without a
+// public-read policy (a VaultS3 behaviour kept for existing sites), but it used
+// to ignore everything else as well: with Public Access Block on, or with a
+// bucket policy denying everyone s3:GetObject, every object was still handed
+// to anyone, and a user allowed only s3:PutBucketWebsite could publish a bucket
+// whose owner had blocked public access. Public Access Block now keeps the
+// website private, as it does a public policy, and a Deny covers the object it
+// names. A directory request is judged by the index document it would serve.
+func (h *Handler) websiteOpenToAnonymous(bucket, key string, ctx map[string]string) bool {
+	if pab, err := h.store.GetPublicAccessBlock(bucket); err == nil && pab != nil {
+		if pab.BlockPublicPolicy || pab.RestrictPublicBuckets {
+			return false
+		}
+	}
+	served := key
+	if served == "" || strings.HasSuffix(served, "/") {
+		cfg, err := h.store.GetWebsiteConfig(bucket)
+		if err != nil {
+			return false
+		}
+		served += cfg.IndexDocument
+	}
+	return !h.store.BucketPolicyDenies(bucket, served, "s3:GetObject", "", ctx)
+}
+
 // serveErrorDocument serves the custom error document with 404 status.
 func (h *Handler) serveErrorDocument(w http.ResponseWriter, bucket, errorDoc string) {
 	meta, reader, size, status := h.openWebsiteObject(bucket, errorDoc)

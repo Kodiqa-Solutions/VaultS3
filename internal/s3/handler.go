@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Kodiqa-Solutions/VaultS3/internal/bucketcrypto"
 	"github.com/Kodiqa-Solutions/VaultS3/internal/iam"
@@ -197,6 +198,13 @@ func (h *Handler) SetPerBucketMode(on bool) {
 func (h *Handler) SetPrivateEndpoints(webhooks, lambda bool) {
 	h.buckets.allowPrivateWebhooks = webhooks
 	h.buckets.allowPrivateLambda = lambda
+}
+
+// SetSealProbe gives GET and HEAD a way to read from the stored blob whether an
+// object is really encrypted, so the SSE header describes the object and not
+// only the bucket's current setting.
+func (h *Handler) SetSealProbe(fn func(bucket, key, versionID string) (sealed, known bool)) {
+	h.objects.sealProbe = fn
 }
 
 func (h *Handler) SetKeyManager(m *bucketcrypto.Manager) {
@@ -420,6 +428,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeS3Error(w, "InvalidArgument", msg, http.StatusBadRequest)
 			return
 		}
+		// A key that is not valid UTF-8 cannot be saved in its record (see
+		// storage.NewKeyProblem). As with a long key, only a new object is
+		// refused, so one an earlier version stored stays open to requests.
+		if (r.Method == http.MethodPut || r.Method == http.MethodPost) && !utf8.ValidString(key) && !objectStored(h.store, bucket, key) {
+			writeS3Error(w, "InvalidArgument", storage.NewKeyProblem(key), http.StatusBadRequest)
+			return
+		}
 	}
 
 	// Record request metrics
@@ -514,7 +529,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// keeps its authentication. This used to waive it for every GET and HEAD
 		// on the bucket, so an anonymous ?list-type=2, ?versions, ?policy,
 		// ?notification or ?versionId= on a website bucket was answered in full.
-		if servesAsWebsite(r) && h.store.IsBucketWebsite(bucket) {
+		// Public Access Block and a bucket-policy Deny still apply to it.
+		if servesAsWebsite(r) && h.store.IsBucketWebsite(bucket) && h.websiteOpenToAnonymous(bucket, key, anonCtx) {
 			authRequired = false
 		}
 	}
@@ -1647,6 +1663,12 @@ func servesAsWebsite(r *http.Request) bool {
 // enters must ask this.
 func objectKeyProblem(key string) string {
 	return storage.KeyProblem(key)
+}
+
+// newObjectKeyProblem is objectKeyProblem for a key carried in a body (a form
+// upload, a Snowball entry) that is about to name a new object.
+func newObjectKeyProblem(key string) string {
+	return storage.NewKeyProblem(key)
 }
 
 // anonymousPolicyContext is the condition context a bucket policy is evaluated

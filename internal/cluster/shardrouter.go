@@ -251,6 +251,10 @@ func (r *ShardRouter) writeViaMembers(shard int, m *ShardMap, bucket string, dat
 			r.rememberLeader(shard, id)
 			return nil
 		}
+		if committedAnswer(err) {
+			r.rememberLeader(shard, id)
+			return err
+		}
 		lastErr = err
 		var redirect *shardLeaderRedirect
 		if asShardLeaderRedirect(err, &redirect) && redirect.leader != "" && !tried[redirect.leader] {
@@ -259,6 +263,8 @@ func (r *ShardRouter) writeViaMembers(shard int, m *ShardMap, bucket string, dat
 			if leaderAddr, ok := r.addrOf(redirect.leader); ok {
 				if err := r.postApply(leaderAddr, shard, bucket, data); err == nil {
 					return nil
+				} else if committedAnswer(err) {
+					return err
 				} else {
 					lastErr = err
 				}
@@ -266,6 +272,18 @@ func (r *ShardRouter) writeViaMembers(shard int, m *ShardMap, bucket string, dat
 		}
 	}
 	return fmt.Errorf("%w: shard %d write: %v", ErrShardUnavailable, shard, lastErr)
+}
+
+// committedAnswer reports a shard leader's answer to a write it committed,
+// which is final: the record is stored and the answer is for the writer to act
+// on. metadata.ErrBucketDeleteInFlight is such an answer, and the writer has to
+// receive it to settle the write with the control group. Treated as a failed
+// attempt, it was replaced by the next member's answer (usually a redirect to
+// the leader already asked), and a write into a bucket deleted and created
+// again at once was refused as unavailable until the flag expired.
+func committedAnswer(err error) bool {
+	_, ok := metadata.BucketDeleteInFlightSince(err)
+	return ok
 }
 
 // Compile-time check that the cluster router satisfies what the store needs.

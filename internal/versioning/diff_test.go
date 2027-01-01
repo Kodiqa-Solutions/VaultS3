@@ -1,6 +1,7 @@
 package versioning
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -188,5 +189,25 @@ func TestReadLines_Empty(t *testing.T) {
 	lines := readLines(strings.NewReader(""))
 	if len(lines) != 0 {
 		t.Errorf("expected 0 lines, got %d", len(lines))
+	}
+}
+
+// The dashboard (web/src/api/versions.ts, DiffResponse) reads these exact JSON
+// names. It once expected a different shape and showed every diff as an empty
+// binary comparison, so a rename here must change the client too.
+func TestDiffResult_JSONShape(t *testing.T) {
+	b, err := json.Marshal(DiffResult{
+		Type:     "text",
+		Lines:    []DiffLine{{Type: "add", Line: "x", Num: 1}},
+		MetaDiff: map[string][2]string{"etag": {"a", "b"}},
+		SizeA:    1,
+		SizeB:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"type":"text","lines":[{"type":"add","line":"x","num":1}],"meta_diff":{"etag":["a","b"]},"size_a":1,"size_b":2}`
+	if string(b) != want {
+		t.Fatalf("diff JSON changed:\n got %s\nwant %s", b, want)
 	}
 }

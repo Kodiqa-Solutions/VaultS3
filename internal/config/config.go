@@ -203,9 +203,16 @@ type LambdaConfig struct {
 	// call internal services. (env: VAULTS3_LAMBDA_ALLOW_PRIVATE_ENDPOINTS=true)
 	AllowPrivateEndpoints bool  `yaml:"allow_private_endpoints"`
 	MaxResponseSize       int64 `yaml:"max_response_size"`
-	TimeoutSecs           int   `yaml:"timeout_secs"`
-	MaxWorkers            int   `yaml:"max_workers"`
-	QueueSize             int   `yaml:"queue_size"`
+	// MaxBodySize caps the object body a trigger with include_body sends, in
+	// bytes, whatever the trigger's own max_body_size says. The body is held
+	// in memory about three times over (bytes, base64, JSON) per worker, and a
+	// trigger is set by the bucket owner, so without a server-side cap one
+	// bucket could make every worker buffer a huge object at once. Objects
+	// larger than the cap are sent without a body. 0 means 10 MB.
+	MaxBodySize int64 `yaml:"max_body_size"`
+	TimeoutSecs int   `yaml:"timeout_secs"`
+	MaxWorkers  int   `yaml:"max_workers"`
+	QueueSize   int   `yaml:"queue_size"`
 }
 
 type RateLimitConfig struct {
@@ -681,6 +688,7 @@ func parse(data []byte) (*Config, error) {
 		},
 		Lambda: LambdaConfig{
 			MaxResponseSize: 10 * 1024 * 1024, // 10MB
+			MaxBodySize:     10 * 1024 * 1024, // 10MB
 			TimeoutSecs:     30,
 			MaxWorkers:      4,
 			QueueSize:       256,

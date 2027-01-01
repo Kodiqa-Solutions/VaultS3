@@ -511,3 +511,45 @@ func TestPullChecksTheLockAgainAfterTheTransfer(t *testing.T) {
 		}
 	}
 }
+
+// Push replication read the plain path, where only an object from before
+// versioning lives. In a bucket with versioning it sent those stale bytes
+// over the peer's copy, or found nothing and dropped the event, so no version
+// written there ever reached the peer. It now sends the current version.
+func TestPushReplicationSendsTheCurrentVersion(t *testing.T) {
+	local, remote := newSite(t), newSite(t)
+	srv, _ := peerServer(t, remote)
+	local.put(t, "bkt", "k", "OLD pre-versioning")
+	now := time.Now()
+	id := vid(now, 1)
+	local.putVersion(t, "bkt", "k", id, "NEW version", now, nil)
+	local.putVersion(t, "bkt", "only-versioned", vid(now, 2), "versioned only", now, nil)
+
+	w := pushWorker(local, srv.URL, nil)
+	for _, key := range []string{"k", "only-versioned"} {
+		if err := local.store.EnqueueReplication(metadata.ReplicationEvent{Peer: "p", Type: "put", Bucket: "bkt", Key: key}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.processQueue()
+	if got, _ := remote.read(t, "bkt", "k"); got != "NEW version" {
+		t.Errorf("peer has %q, want the current version", got)
+	}
+	if got, ok := remote.read(t, "bkt", "only-versioned"); !ok || got != "versioned only" {
+		t.Errorf("a key with only versions reached the peer as %q (present %v)", got, ok)
+	}
+
+	// A current delete marker sends nothing: the stale pre-versioning bytes
+	// must not come back on the peer, and the delete event removes its copy.
+	local.deleteMarker(t, "bkt", "k", vid(now, 3), now)
+	if err := local.store.EnqueueReplication(metadata.ReplicationEvent{Peer: "p", Type: "put", Bucket: "bkt", Key: "k", VersionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	w.processQueue()
+	if got, _ := remote.read(t, "bkt", "k"); got != "NEW version" {
+		t.Errorf("a put event behind a delete marker sent %q", got)
+	}
+	if ev := queued(t, local); len(ev) != 0 {
+		t.Errorf("events not acked: %+v", ev)
+	}
+}

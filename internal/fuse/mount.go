@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -135,8 +136,7 @@ func (v *VaultFS) Lookup(ctx context.Context, name string, out *gofuse.EntryOut)
 	ttl := time.Duration(v.cfg.MetadataTTLSecs) * time.Second
 
 	// Check if it's a directory (has objects with this prefix)
-	objects, err := v.listObjects(fullKey+"/", "/")
-	if err == nil && len(objects) > 0 {
+	if v.dirExists(fullKey + "/") {
 		child := &VaultFS{cfg: v.cfg, client: v.client, blockCache: v.blockCache, metaCache: v.metaCache}
 		out.Mode = syscall.S_IFDIR | 0755
 		out.SetAttrTimeout(ttl)
@@ -145,12 +145,12 @@ func (v *VaultFS) Lookup(ctx context.Context, name string, out *gofuse.EntryOut)
 	}
 
 	// Check if it's a file
-	size, err := v.headObject(fullKey)
+	size, etag, err := v.headObject(fullKey)
 	if err != nil {
 		return nil, syscall.ENOENT
 	}
 
-	child := &VaultFile{cfg: v.cfg, client: v.client, key: fullKey, size: size, blockCache: v.blockCache, metaCache: v.metaCache}
+	child := &VaultFile{cfg: v.cfg, client: v.client, key: fullKey, size: size, etag: etag, blockCache: v.blockCache, metaCache: v.metaCache}
 	out.Mode = syscall.S_IFREG | 0644
 	out.Size = uint64(size)
 	out.SetAttrTimeout(ttl)
@@ -192,7 +192,58 @@ func (v *VaultFS) listObjects(prefix, delimiter string) ([]objectEntry, error) {
 	return entries, nil
 }
 
+// dirExists reports whether anything is stored under prefix, so that a name
+// can be shown as a folder. One entry answers that: Lookup used to list the
+// whole folder, every page of it, for each name the kernel looked up, and a
+// stat in a folder of a million keys read all of them. A cached full listing
+// is used when there is one. An error counts as no folder, as before, and the
+// name is then tried as a file.
+func (v *VaultFS) dirExists(prefix string) bool {
+	if objs, ok := v.metaCache.GetList(v.cfg.Bucket, prefix, "/"); ok {
+		return len(objs) > 0
+	}
+	entries, _, _, err := v.listPage(prefix, "/", "", 1)
+	return err == nil && len(entries) > 0
+}
+
+// maxListPages bounds how many ListObjectsV2 pages one directory listing
+// follows, so a server that kept answering IsTruncated with a fresh token
+// cannot keep a Readdir running for ever. At 1000 keys a page it is 10 million
+// entries.
+const maxListPages = 10000
+
+// doListObjects lists every key and common prefix under prefix. It used to
+// read only the first page of 1000, so ls, cp -r and rsync on the mount
+// silently missed the rest of a larger folder.
 func (v *VaultFS) doListObjects(prefix, delimiter string) ([]objectEntry, error) {
+	var entries []objectEntry
+	token := ""
+	for page := 0; ; page++ {
+		if page >= maxListPages {
+			return nil, syscall.EIO
+		}
+		pageEntries, next, truncated, err := v.listPage(prefix, delimiter, token, 1000)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, pageEntries...)
+		if !truncated {
+			return entries, nil
+		}
+		// A truncated page without a new token cannot be continued. Showing
+		// what arrived would be the same silent partial listing, so it is an
+		// error instead.
+		if next == "" || next == token {
+			return nil, syscall.EIO
+		}
+		token = next
+	}
+}
+
+// listPage sends one ListObjectsV2 request and returns its entries, the token
+// for the next page and whether the listing was truncated. maxKeys is the
+// page size asked for.
+func (v *VaultFS) listPage(prefix, delimiter, token string, maxKeys int) ([]objectEntry, string, bool, error) {
 	params := url.Values{}
 	params.Set("list-type", "2")
 	if prefix != "" {
@@ -201,32 +252,35 @@ func (v *VaultFS) doListObjects(prefix, delimiter string) ([]objectEntry, error)
 	if delimiter != "" {
 		params.Set("delimiter", delimiter)
 	}
-	params.Set("max-keys", "1000")
+	params.Set("max-keys", strconv.Itoa(maxKeys))
+	if token != "" {
+		params.Set("continuation-token", token)
+	}
 
 	reqURL, err := s3URL(v.cfg, "")
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	req, err := http.NewRequest("GET", reqURL+"?"+params.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	signRequest(req, v.cfg.AccessKey, v.cfg.SecretKey, v.cfg.Region)
 
 	resp, err := v.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	// An error answer is XML too, and read as a listing it looked like an
 	// empty directory.
 	if resp.StatusCode != http.StatusOK {
-		return nil, statusErrno(resp.StatusCode)
+		return nil, "", false, statusErrno(resp.StatusCode)
 	}
 	content := string(body)
 
@@ -244,45 +298,55 @@ func (v *VaultFS) doListObjects(prefix, delimiter string) ([]objectEntry, error)
 		}
 	}
 
-	return entries, nil
+	truncated := false
+	if vals := extractXMLValues(content, "IsTruncated"); len(vals) > 0 {
+		truncated = strings.TrimSpace(vals[0]) == "true"
+	}
+	next := ""
+	if vals := extractXMLValues(content, "NextContinuationToken"); len(vals) > 0 {
+		next = html.UnescapeString(strings.TrimSpace(vals[0]))
+	}
+	return entries, next, truncated, nil
 }
 
-func (v *VaultFS) headObject(key string) (int64, error) {
+func (v *VaultFS) headObject(key string) (int64, string, error) {
 	// Check metadata cache first
-	if size, ok := v.metaCache.GetHead(v.cfg.Bucket, key); ok {
-		return size, nil
+	if size, etag, ok := v.metaCache.GetHead(v.cfg.Bucket, key); ok {
+		return size, etag, nil
 	}
 
-	size, err := v.doHeadObject(key)
+	size, etag, err := v.doHeadObject(key)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	v.metaCache.PutHead(v.cfg.Bucket, key, size)
-	return size, nil
+	v.metaCache.PutHead(v.cfg.Bucket, key, size, etag)
+	return size, etag, nil
 }
 
-func (v *VaultFS) doHeadObject(key string) (int64, error) {
+// doHeadObject returns the size and the ETag of an object. The ETag names the
+// version the file's blocks are cached and fetched under.
+func (v *VaultFS) doHeadObject(key string) (int64, string, error) {
 	reqURL, err := s3URL(v.cfg, key)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	req, err := http.NewRequest("HEAD", reqURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	signRequest(req, v.cfg.AccessKey, v.cfg.SecretKey, v.cfg.Region)
 
 	resp, err := v.client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return 0, fmt.Errorf("not found")
+		return 0, "", statusErrno(resp.StatusCode)
 	}
 
-	return resp.ContentLength, nil
+	return resp.ContentLength, resp.Header.Get("ETag"), nil
 }
 
 // VaultFile represents a file in the FUSE filesystem.
@@ -291,26 +355,90 @@ type VaultFile struct {
 	cfg        MountConfig
 	client     *http.Client
 	key        string
-	size       int64
 	blockCache *BlockCache
 	metaCache  *MetaCache
+
+	mu    sync.Mutex
+	size  int64
+	etag  string // version seen by Lookup, empty for a file made by Create
+	stale bool   // a read found the object changed, so size and etag are old
+}
+
+// version returns the size and ETag the file is read under. When a read found
+// that another client overwrote the object, they are fetched again first:
+// the kernel keeps this inode for the entry timeout and opens it again without
+// a Lookup, so every open in that window used to ask for the old version and
+// fail with EIO instead of reading the new one. If the object cannot be read
+// now, the old values are kept and the error is returned.
+func (f *VaultFile) version() (int64, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stale {
+		size, etag, err := f.fs().doHeadObject(f.key)
+		if err != nil {
+			return f.size, f.etag, err
+		}
+		f.metaCache.PutHead(f.cfg.Bucket, f.key, size, etag)
+		f.size, f.etag, f.stale = size, etag, false
+	}
+	return f.size, f.etag, nil
+}
+
+// fs returns a VaultFS that only carries what doHeadObject needs.
+func (f *VaultFile) fs() *VaultFS {
+	return &VaultFS{cfg: f.cfg, client: f.client, blockCache: f.blockCache, metaCache: f.metaCache}
+}
+
+// markStale records that the object no longer has the ETag etag. It is
+// ignored when the file already moved on to another version.
+func (f *VaultFile) markStale(etag string) {
+	f.mu.Lock()
+	changed := !f.stale && f.etag == etag
+	if changed {
+		f.stale = true
+	}
+	f.mu.Unlock()
+	// The kernel caches the file's size for the attribute timeout, so after
+	// an overwrite with a different length it would cut a read of the new
+	// version short, or ask past its end. Telling it to forget the
+	// attributes and cached pages makes it call Getattr again. It is sent
+	// from a goroutine because the kernel may wait on the read request that
+	// found the change, and it is only possible on a mounted inode.
+	if changed && f.StableAttr().Ino != 0 {
+		go f.NotifyContent(0, 0)
+	}
 }
 
 func (f *VaultFile) Getattr(ctx context.Context, fh fs.FileHandle, out *gofuse.AttrOut) syscall.Errno {
+	// An error keeps the last known size, as before: an open handle may
+	// still be asking, and the next open reports the failure.
+	size, _, _ := f.version()
 	out.Mode = syscall.S_IFREG | 0644
-	out.Size = uint64(f.size)
+	out.Size = uint64(size)
 	out.SetTimeout(time.Duration(f.cfg.MetadataTTLSecs) * time.Second)
 	return 0
 }
 
 func (f *VaultFile) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	return &VaultFileHandle{cfg: f.cfg, client: f.client, key: f.key, size: f.size, blockCache: f.blockCache}, 0, 0
+	size, etag, err := f.version()
+	if err != nil {
+		return nil, 0, toErrno(err)
+	}
+	return f.handle(size, etag), 0, 0
+}
+
+func (f *VaultFile) handle(size int64, etag string) *VaultFileHandle {
+	return &VaultFileHandle{cfg: f.cfg, client: f.client, key: f.key, size: size, etag: etag, blockCache: f.blockCache, metaCache: f.metaCache, file: f}
 }
 
 func (f *VaultFile) Read(ctx context.Context, fh fs.FileHandle, dest []byte, off int64) (gofuse.ReadResult, syscall.Errno) {
 	h, ok := fh.(*VaultFileHandle)
 	if !ok {
-		h = &VaultFileHandle{cfg: f.cfg, client: f.client, key: f.key, size: f.size, blockCache: f.blockCache}
+		size, etag, err := f.version()
+		if err != nil {
+			return nil, toErrno(err)
+		}
+		h = f.handle(size, etag)
 	}
 	return h.Read(ctx, dest, off)
 }
@@ -321,7 +449,34 @@ type VaultFileHandle struct {
 	client     *http.Client
 	key        string
 	size       int64
+	etag       string
 	blockCache *BlockCache
+	metaCache  *MetaCache
+	file       *VaultFile // the inode it was opened on, nil in some tests
+}
+
+// fetch reads one range and, when it finds that the object was overwritten
+// since the handle was opened, drops what the mount cached about that old
+// version (only that one, so a handle that keeps retrying does not throw away
+// what newer opens cached). The
+// handle itself keeps failing with ESTALE, since going on with the new
+// version would hand the reader a mix of two objects, but the next open, and
+// the next Lookup, then see the new version at once instead of the old HEAD
+// answer for the rest of the metadata TTL.
+func (h *VaultFileHandle) fetch(start, end int64) ([]byte, error) {
+	data, err := h.fetchRange(start, end)
+	if errors.Is(err, syscall.ESTALE) {
+		if h.blockCache != nil {
+			h.blockCache.InvalidateVersion(h.cfg.Bucket, h.key, h.etag)
+		}
+		if h.metaCache != nil {
+			h.metaCache.InvalidateHeadVersion(h.cfg.Bucket, h.key, h.etag)
+		}
+		if h.file != nil {
+			h.file.markStale(h.etag)
+		}
+	}
+	return data, err
 }
 
 func (h *VaultFileHandle) Read(ctx context.Context, dest []byte, off int64) (gofuse.ReadResult, syscall.Errno) {
@@ -336,7 +491,7 @@ func (h *VaultFileHandle) Read(ctx context.Context, dest []byte, off int64) (gof
 
 	// If no block cache, do a direct range request
 	if h.blockCache == nil {
-		data, err := h.fetchRange(off, end-1)
+		data, err := h.fetch(off, end-1)
 		if err != nil {
 			return nil, toErrno(err)
 		}
@@ -355,13 +510,13 @@ func (h *VaultFileHandle) Read(ctx context.Context, dest []byte, off int64) (gof
 			blockEnd = h.size
 		}
 
-		block := h.blockCache.Get(h.cfg.Bucket, h.key, blockIdx)
+		block := h.blockCache.Get(h.cfg.Bucket, h.key, h.etag, blockIdx)
 		if block == nil {
-			fetched, err := h.fetchRange(blockStart, blockEnd-1)
+			fetched, err := h.fetch(blockStart, blockEnd-1)
 			if err != nil {
 				return nil, toErrno(err)
 			}
-			h.blockCache.Put(h.cfg.Bucket, h.key, blockIdx, fetched)
+			h.blockCache.Put(h.cfg.Bucket, h.key, h.etag, blockIdx, fetched)
 			block = fetched
 		}
 
@@ -382,6 +537,12 @@ func (h *VaultFileHandle) Read(ctx context.Context, dest []byte, off int64) (gof
 // The status is checked before the body is used. It used to be ignored, so a
 // 403 or 404 answer had its XML error document served, and cached, as the
 // file's contents.
+//
+// When the version is known, the range is asked with If-Match and the answer's
+// ETag is checked too. Without that, a read after another client overwrote the
+// object took bytes of the new version for a file whose size and cached
+// blocks came from the old one, and cached them under the old one. ESTALE
+// tells the reader to open the file again.
 func (h *VaultFileHandle) fetchRange(start, end int64) ([]byte, error) {
 	reqURL, err := s3URL(h.cfg, h.key)
 	if err != nil {
@@ -392,6 +553,9 @@ func (h *VaultFileHandle) fetchRange(start, end int64) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	if h.etag != "" {
+		req.Header.Set("If-Match", h.etag)
+	}
 	signRequest(req, h.cfg.AccessKey, h.cfg.SecretKey, h.cfg.Region)
 
 	resp, err := h.client.Do(req)
@@ -399,6 +563,16 @@ func (h *VaultFileHandle) fetchRange(start, end int64) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusPreconditionFailed && h.etag != "" {
+		return nil, syscall.ESTALE
+	}
+	if (resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK) && h.etag != "" {
+		if got := resp.Header.Get("ETag"); got != "" && normalizeETag(got) != normalizeETag(h.etag) {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			return nil, syscall.ESTALE
+		}
+	}
 
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
@@ -414,6 +588,15 @@ func (h *VaultFileHandle) fetchRange(start, end int64) ([]byte, error) {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, statusErrno(resp.StatusCode)
 	}
+}
+
+// normalizeETag drops the quotes and a weak marker, so a server that quotes
+// its ETags differently from another node (an erasure object served by a node
+// before 5.0.23, say) is not taken for a changed object.
+func normalizeETag(etag string) string {
+	etag = strings.TrimSpace(etag)
+	etag = strings.TrimPrefix(etag, "W/")
+	return strings.Trim(etag, "\"")
 }
 
 // statusErrno maps an S3 error status to the errno a filesystem caller

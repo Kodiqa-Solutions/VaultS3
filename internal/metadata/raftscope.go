@@ -60,6 +60,8 @@ var raftOwnedBuckets = [][]byte{
 	bucketStatsBucket,
 	// Adjusted only by writes the state machine applies, like bucket_stats.
 	bucketStoredBucket,
+	// Written only by a metadata shard's state machine (bucketdelete.go).
+	bucketDeleteChecksBucket,
 }
 
 // nodeLocalBuckets hold records this node writes for itself, outside Raft. A
@@ -146,6 +148,12 @@ func (s *Store) CreateBucketAt(name string, createdAt time.Time) error {
 		b := tx.Bucket(bucketsBucket)
 		if b.Get([]byte(name)) != nil {
 			return fmt.Errorf("bucket already exists: %s", name)
+		}
+		// As in CreateBucket: a new bucket starts empty, so records a write
+		// left behind after an earlier bucket of this name was deleted are
+		// dropped. This reads only the state, so every node drops the same.
+		if err := dropBucketRecordsTx(tx, name); err != nil {
+			return err
 		}
 		info := BucketInfo{Name: name, CreatedAt: createdAt.UTC()}
 		data, err := json.Marshal(info)

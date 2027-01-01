@@ -329,13 +329,18 @@ func (h *APIHandler) consoleDeleteObject(bucket, key string) error {
 	// A record an earlier version stored under a key the server now refuses
 	// ("./doc", ".vs/X/null") names another object's file. Only the record
 	// goes; deleting the file would destroy that other object, past its lock.
+	//
+	// The record goes first and the bytes after, as for an S3 delete: a failed
+	// metadata delete then leaves the object whole rather than listed with its
+	// data gone. Bytes a failed engine delete leaves behind are an orphan for
+	// the reclaim scan.
+	if err := h.store.DeleteObjectMeta(bucket, key); err != nil {
+		return &deleteNotRecordedError{op: "DeleteObjectMeta", err: err}
+	}
 	if storage.KeyProblem(key) != "" {
 		slog.Warn("deleting the record of a key this server no longer accepts, keeping the file it named", "bucket", bucket, "key", key)
 	} else if err := h.engine.DeleteObject(bucket, key); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("delete data: %w", err)
-	}
-	if err := h.store.DeleteObjectMeta(bucket, key); err != nil {
-		return &deleteNotRecordedError{op: "DeleteObjectMeta", err: err}
+		slog.Warn("could not remove the data of a deleted object, left for the reclaim scan", "bucket", bucket, "key", key, "error", err)
 	}
 	if storage.KeyProblem(key) == "" {
 		h.reapElsewhere(bucket, key, "")
@@ -598,7 +603,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 		if exact := r.URL.Query().Get("key"); exact != "" && user == "admin" {
 			key = exact // forwarded by the node that authorized it (forwardUpload)
 		}
-		if err := validateObjectKey(key); err != nil {
+		if err := validateNewObjectKey(key); err != nil {
 			part.Close()
 			continue
 		}
@@ -798,9 +803,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 				}
 				h.reapElsewhere(bucket, key, "")
 			}
-			if h.onReplication != nil {
-				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, versionID)
-			}
+			h.objectCreated(bucket, key, written, etag, versionID)
 		} else {
 			stored := func() bool {
 				defer storage.LockObjectKeyShared(bucket, key)()
@@ -842,9 +845,7 @@ func (h *APIHandler) handleUpload(w http.ResponseWriter, r *http.Request, bucket
 				continue
 			}
 			h.copyToReplicas(bucket, key, "", etag, written)
-			if h.onReplication != nil {
-				h.onReplication("s3:ObjectCreated:Put", bucket, key, written, etag, "")
-			}
+			h.objectCreated(bucket, key, written, etag, "")
 		}
 
 		results = append(results, uploadResult{
@@ -1109,6 +1110,21 @@ func (z *zipEntryWriter) errorText() string {
 	return strings.TrimSpace(string(z.errBuf))
 }
 
+// zipEntryName is the name an object is stored under in a zip download. A
+// zip entry name may use only forward slashes and must not start with a drive
+// letter, but a key may hold both: storage only splits keys on '/', so the key
+// "..\..\Startup\x.bat" passed the zip slip check and was written as it is,
+// and an extractor that treats '\' as a separator on Windows wrote it outside
+// the folder. Backslashes become '_', and so does the colon of a leading drive
+// letter, which leaves every '/'-separated segment a plain file name.
+func zipEntryName(key string) string {
+	name := strings.ReplaceAll(key, "\\", "_")
+	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'a' && name[0] <= 'z') || (name[0] >= 'A' && name[0] <= 'Z')) {
+		name = name[:1] + "_" + name[2:]
+	}
+	return name
+}
+
 // zipErrorsName is the archive entry that lists what could not be included.
 const zipErrorsName = "errors.txt"
 
@@ -1158,6 +1174,7 @@ func (h *APIHandler) handleDownloadZip(w http.ResponseWriter, r *http.Request, b
 		skipped = append(skipped, key+": "+reason)
 	}
 	seen := make(map[string]bool, len(keys))
+	names := make(map[string]string, len(keys))
 	for _, key := range keys {
 		if seen[key] {
 			continue
@@ -1177,8 +1194,20 @@ func (h *APIHandler) handleDownloadZip(w http.ResponseWriter, r *http.Request, b
 			skip(key, err.Error())
 			continue
 		}
-		entry := &zipEntryWriter{zw: zw, name: key}
+		// A name is held only by a key whose entry was written. Reserved
+		// earlier, a denied or missing key took the name from a later key
+		// that would have been included, and errors.txt named it as the
+		// holder although it was not in the archive.
+		name := zipEntryName(key)
+		if other, taken := names[name]; taken {
+			skip(key, fmt.Sprintf("its name in the archive, %q, is already used by %q", name, other))
+			continue
+		}
+		entry := &zipEntryWriter{zw: zw, name: name}
 		if handled, status, msg := h.proxyConsoleRequest(r, http.MethodGet, bucket, "download", key, entry); handled {
+			if entry.entry != nil {
+				names[name] = key
+			}
 			if status != http.StatusOK || entry.err != nil {
 				skip(key, fmt.Sprintf("owner node answered %d: %s", status, msg))
 			}
@@ -1189,12 +1218,13 @@ func (h *APIHandler) handleDownloadZip(w http.ResponseWriter, r *http.Request, b
 			skip(key, "not found or unreadable on this node: "+err.Error())
 			continue
 		}
-		fw, err := zw.Create(key)
+		fw, err := zw.Create(name)
 		if err != nil {
 			reader.Close()
 			skip(key, err.Error())
 			continue
 		}
+		names[name] = key
 		if _, err := io.Copy(fw, reader); err != nil {
 			skip(key, "read failed part way, the entry is incomplete: "+err.Error())
 		}

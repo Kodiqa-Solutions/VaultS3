@@ -120,7 +120,24 @@ func (h *APIHandler) handleReencrypt(w http.ResponseWriter, r *http.Request) {
 					rep.Errors = append(rep.Errors, fmt.Sprintf("%s/%s: is being written, run again", b.Name, obj.Key))
 					continue
 				}
+				// A delete or a lifecycle expiry does not take the key lock, only
+				// the commit lock, so the rewrite holds that too, taken after
+				// the key lock as everywhere else. Without it a delete that
+				// ran between the rewrite's read and its write was undone on
+				// disk: the bytes of the deleted object came back as a file
+				// with no record. Under the lock the record must still be the
+				// one listed, or the object was deleted or replaced since and
+				// there is nothing to rewrite.
+				unlockCommit := storage.LockCommit(b.Name, obj.Key)
+				if cur, _ := h.store.GetObjectMeta(b.Name, obj.Key); cur == nil || cur.DeleteMarker ||
+					cur.ETag != obj.ETag || cur.LastModified != obj.LastModified {
+					unlockCommit()
+					unlock()
+					rep.Errors = append(rep.Errors, fmt.Sprintf("%s/%s: changed or deleted while listed, skipped", b.Name, obj.Key))
+					continue
+				}
 				err = lf.RewriteObject(b.Name, obj.Key)
+				unlockCommit()
 				unlock()
 				if err != nil {
 					rep.Errors = append(rep.Errors, fmt.Sprintf("%s/%s: rewrite: %v", b.Name, obj.Key, err))

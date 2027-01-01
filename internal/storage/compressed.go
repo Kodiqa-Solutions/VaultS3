@@ -36,6 +36,14 @@ var excludedExtensions = map[string]bool{
 type CompressedEngine struct {
 	inner         Engine
 	ExcludedTypes map[string]bool // additional excluded extensions
+
+	// RecordSize, when set, returns the size the object's record gives, for
+	// an object or one version of it (versionID "" is the current object).
+	// It settles the one case the bytes alone cannot: a blob that starts with
+	// a gzip or single-frame zstd magic may be one this engine wrote before
+	// the seekable format, or a user's own .js or .bin stored as it came while
+	// compression was off. See decompressChecked.
+	RecordSize func(bucket, key, versionID string) (int64, bool)
 }
 
 func NewCompressedEngine(inner Engine) *CompressedEngine {
@@ -85,7 +93,7 @@ func (c *CompressedEngine) GetObject(bucket, key string) (ReadSeekCloser, int64,
 	if IsDirMarker(key) || !c.shouldCompress(key) {
 		return c.inner.GetObject(bucket, key)
 	}
-	return c.getAndDecompress(func() (ReadSeekCloser, int64, error) {
+	return c.getAndDecompress(bucket, key, "", func() (ReadSeekCloser, int64, error) {
 		return c.inner.GetObject(bucket, key)
 	})
 }
@@ -123,7 +131,7 @@ func (c *CompressedEngine) GetObjectVersion(bucket, key, versionID string) (Read
 	if !c.shouldCompress(key) {
 		return c.inner.GetObjectVersion(bucket, key, versionID)
 	}
-	return c.getAndDecompress(func() (ReadSeekCloser, int64, error) {
+	return c.getAndDecompress(bucket, key, versionID, func() (ReadSeekCloser, int64, error) {
 		return c.inner.GetObjectVersion(bucket, key, versionID)
 	})
 }
@@ -203,12 +211,16 @@ func (c *CompressedEngine) compressAndPut(reader io.Reader, size int64, putFn fu
 // getAndDecompress returns the object's plaintext as a STREAMING reader whose
 // time-to-first-byte does not depend on object size (issue #38) and whose memory
 // does not depend on it either. See decompressIfCompressed for the formats.
-func (c *CompressedEngine) getAndDecompress(getFn func() (ReadSeekCloser, int64, error)) (ReadSeekCloser, int64, error) {
+func (c *CompressedEngine) getAndDecompress(bucket, key, versionID string, getFn func() (ReadSeekCloser, int64, error)) (ReadSeekCloser, int64, error) {
 	src, storedSize, err := getFn()
 	if err != nil {
 		return nil, 0, err
 	}
-	return decompressIfCompressed(src, storedSize)
+	var record func() (int64, bool)
+	if c.RecordSize != nil {
+		record = func() (int64, bool) { return c.RecordSize(bucket, key, versionID) }
+	}
+	return decompressChecked(src, storedSize, record)
 }
 
 // decompressIfCompressed decodes a stored blob when it carries a zstd or gzip
@@ -232,6 +244,28 @@ func (c *CompressedEngine) getAndDecompress(getFn func() (ReadSeekCloser, int64,
 //
 // Only a source that cannot seek at all still decodes into memory.
 func decompressIfCompressed(src ReadSeekCloser, storedSize int64) (ReadSeekCloser, int64, error) {
+	return decompressChecked(src, storedSize, nil)
+}
+
+// decompressChecked is decompressIfCompressed with the object's record at
+// hand, when record is not nil. A gzip or single-frame zstd blob is then
+// served as stored when the record gives the stored length and decoding would
+// give another. That is a user's own compressed file (a pre-gzipped app.js
+// served with Content-Encoding: gzip, say) written while compression was off:
+// decoding it on read once compression was turned on sent other bytes, of
+// another length, than the client had stored. Something this engine
+// compressed is never recorded at its compressed length, because the record
+// keeps the plaintext size. Seekable zstd is only ever written here, so it is
+// decoded without asking, and the record is looked up only for the two legacy
+// layouts.
+func decompressChecked(src ReadSeekCloser, storedSize int64, record func() (int64, bool)) (ReadSeekCloser, int64, error) {
+	storedAsIs := func(decoded int64) bool {
+		if record == nil || decoded == storedSize {
+			return false
+		}
+		size, ok := record()
+		return ok && size == storedSize
+	}
 	magic := make([]byte, 4)
 	n, _ := io.ReadFull(src, magic)
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
@@ -262,9 +296,15 @@ func decompressIfCompressed(src ReadSeekCloser, storedSize int64) (ReadSeekClose
 			// EncodeAll always recorded the content size, so this is rare; count
 			// the plaintext with one pass through the decoder rather than hold it.
 			if size, err = decodedSize(src, newDec); err != nil {
+				if storedAsIs(-1) {
+					return rewound(src, storedSize)
+				}
 				src.Close()
 				return nil, 0, err
 			}
+		}
+		if storedAsIs(size) {
+			return rewound(src, storedSize)
 		}
 		return &decompressStream{src: src, size: size, newDec: newDec}, size, nil
 	case n >= 2 && magic[0] == 0x1F && magic[1] == 0x8B:
@@ -273,9 +313,15 @@ func decompressIfCompressed(src ReadSeekCloser, storedSize int64) (ReadSeekClose
 		if !ok {
 			var err error
 			if size, err = decodedSize(src, newDec); err != nil {
+				if storedAsIs(-1) {
+					return rewound(src, storedSize)
+				}
 				src.Close()
 				return nil, 0, err
 			}
+		}
+		if storedAsIs(size) {
+			return rewound(src, storedSize)
 		}
 		return &decompressStream{src: src, size: size, newDec: newDec}, size, nil
 	default:
@@ -283,6 +329,15 @@ func decompressIfCompressed(src ReadSeekCloser, storedSize int64) (ReadSeekClose
 		// inner reader already streams the plaintext.
 		return src, storedSize, nil
 	}
+}
+
+// rewound hands back the stored blob itself, from its first byte.
+func rewound(src ReadSeekCloser, storedSize int64) (ReadSeekCloser, int64, error) {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		src.Close()
+		return nil, 0, err
+	}
+	return src, storedSize, nil
 }
 
 // decodedSize learns the plaintext length of a blob whose container does not

@@ -452,3 +452,106 @@ func (e *PerBucketEngine) isLegacyWrapped(reader ReadSeekCloser, stored int64) b
 	_, err = e.legacy.Open(nil, data[:ns], data[ns:], nil)
 	return err == nil
 }
+
+// ObjectSealed reports whether one stored object is encrypted at rest, read
+// from the stored blob itself rather than from the bucket's configuration.
+// known is false when the bytes cannot settle it, and the caller then keeps
+// whatever it would have said before.
+//
+// The bucket's setting is not the object's state. An object written while the
+// bucket had no encryption stays plaintext after encryption is turned on
+// again, and answering from the bucket told clients such an object was
+// encrypted. A false claim of encryption is worse than none, because it is the
+// answer a compliance check reads.
+//
+// The blob speaks for itself in every format new writes use: a VS3S or VS3X
+// header means sealed, either one under an outer compression from before
+// 4.4.70 too, and without a legacy key anything else is stored as it came. A
+// headerless blob with a legacy key configured may be legacy ciphertext, so
+// that case, and any blob this node cannot open (an erasure coded object,
+// whose shards sit under other names, or data that lives on another node), is
+// left unknown.
+//
+// versionID "null" falls back to the object path, as the read path does for an
+// object stored before its bucket was versioned.
+func (e *PerBucketEngine) ObjectSealed(bucket, key, versionID string) (sealed, known bool) {
+	if IsDirMarker(key) {
+		return false, false
+	}
+	var (
+		r      ReadSeekCloser
+		stored int64
+		err    error
+	)
+	if versionID == "" {
+		r, stored, err = e.Engine.GetObject(bucket, key)
+	} else {
+		r, stored, err = e.Engine.GetObjectVersion(bucket, key, versionID)
+		if err != nil && versionID == "null" {
+			r, stored, err = e.Engine.GetObject(bucket, key)
+		}
+	}
+	if err != nil {
+		return false, false
+	}
+	defer r.Close()
+	// get() serves an empty blob as it is, so an empty object is plaintext.
+	if stored == 0 {
+		return false, true
+	}
+	if isSealedHead(r) {
+		return true, true
+	}
+	if !neverCompressed(key) && hasCompressionMagic(r) && compressedHeadSealed(r) {
+		return true, true
+	}
+	if e.legacy != nil {
+		return false, false
+	}
+	return false, true
+}
+
+// isSealedHead reports whether r starts with a VS3S or VS3X header, and
+// rewinds.
+func isSealedHead(r ReadSeekCloser) bool {
+	var m [4]byte
+	n, _ := io.ReadFull(r, m[:])
+	_, _ = r.Seek(0, io.SeekStart)
+	head := m[:n]
+	return string(head) == streamMagic || bucketcrypto.HasHeader(head)
+}
+
+// compressedHeadSealed decodes only the first bytes of a zstd or gzip blob and
+// reports whether they are a VS3S or VS3X header, the layering writes used
+// before 4.4.70. A blob the compressor wrote over plaintext decodes to the
+// caller's own bytes and answers false.
+func compressedHeadSealed(r ReadSeekCloser) bool {
+	var m [4]byte
+	n, _ := io.ReadFull(r, m[:])
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	var dec io.Reader
+	switch {
+	case n == 4 && m[0] == 0x28 && m[1] == 0xB5 && m[2] == 0x2F && m[3] == 0xFD:
+		d, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return false
+		}
+		defer d.Close()
+		dec = d
+	case n >= 2 && m[0] == 0x1F && m[1] == 0x8B:
+		g, err := gzip.NewReader(r)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = g.Close() }()
+		dec = g
+	default:
+		return false
+	}
+	head := make([]byte, 4)
+	hn, _ := io.ReadFull(dec, head)
+	head = head[:hn]
+	return string(head) == streamMagic || bucketcrypto.HasHeader(head)
+}

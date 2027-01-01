@@ -53,6 +53,18 @@ func (s storeKeyStore) Get(bucket string, version int) ([]byte, bool) {
 	return w, ok
 }
 
+// CatchUp brings this node's copy of the metadata up to the cluster leader
+// before a key change is decided on it. A follower that had not applied a
+// rotate made through another node yet would otherwise write its older record
+// back over it, dropping the new key that objects were already sealed with.
+// On a single node there is nothing to wait for.
+func (s storeKeyStore) CatchUp() error {
+	if b, ok := s.store.(interface{ ReadBarrier() error }); ok {
+		return b.ReadBarrier()
+	}
+	return nil
+}
+
 func (s storeKeyStore) SetCurrent(bucket string, version int, wrapped []byte) error {
 	cfg := s.load(bucket)
 	if cfg.WrappedDEKs == nil {

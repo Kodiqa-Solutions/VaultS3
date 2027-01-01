@@ -112,3 +112,45 @@ func TestSystemFoldersAreNotGivenAway(t *testing.T) {
 		}
 	}
 }
+
+// The walk runs as root on every start over a folder the PUID user owns. If
+// that user swaps a subfolder for a link to a folder outside (/etc, the
+// server's own folder) after it was listed, the walk went into the target and
+// gave its files away. Nothing outside the folder may be reached.
+func TestTheOwnershipWalkDoesNotFollowASwappedFolder(t *testing.T) {
+	base := t.TempDir()
+	meta := filepath.Join(base, "meta")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(meta, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "not-yours"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	reached := false
+	owner := func(fi os.FileInfo) (int, int, bool) {
+		switch {
+		case fi.Name() == "not-yours":
+			reached = true
+		case fi.Name() == "sub" && fi.IsDir():
+			// The race, won: the folder was listed as a folder and is a link
+			// by the time the walk goes into it.
+			sub := filepath.Join(meta, "sub")
+			if err := os.Remove(sub); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, sub); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return uid + 1, gid, true
+	}
+	_, _ = takeOwnership(meta, ownTreeAlways, uid, gid, owner)
+	if reached {
+		t.Fatal("the walk went through a swapped link to a file outside the folder")
+	}
+}
